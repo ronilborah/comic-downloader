@@ -18,8 +18,11 @@ def parse_articles(soup) -> list:
     for article in soup.find_all('article'):
         h1 = article.find('h1')
         img_tag = article.find('img')
-        img_url = img_tag['src'] if img_tag and img_tag.has_attr('src') else None
         
+        img_url = None
+        if img_tag:
+            img_url = img_tag.get('data-src') or img_tag.get('src')
+            
         if h1:
             a_tag = h1.find('a')
             if a_tag and a_tag.has_attr('href'):
@@ -88,26 +91,93 @@ def search_comics_all(query: str) -> list:
         
     return results
 
-def display_image_in_terminal(image_url: str):
-    """Downloads and prints an image in the terminal using climage."""
-    try:
-        import climage
-    except ImportError:
-        # Silently skip if climage is not installed
-        return
-        
-    try:
-        response = requests.get(image_url, headers=HEADERS, timeout=5)
-        response.raise_for_status()
-        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as f:
-            f.write(response.content)
-            tmp_path = f.name
-            
-        output = climage.convert(tmp_path, is_unicode=True, width=40)
-        print(output)
-        os.remove(tmp_path)
-    except Exception:
-        pass
+def open_cover_preview(results: list):
+    """Generates an HTML cover gallery and opens it in the default browser."""
+    import webbrowser
+
+    cards_html = ""
+    for idx, (title, url, img_url) in enumerate(results, start=1):
+        cover = img_url if img_url else ""
+        img_tag = f'<img src="{cover}" alt="{title}" onerror="this.style.display=\'none\'">'
+        cards_html += f"""
+        <div class="card">
+            <div class="number">#{idx}</div>
+            {img_tag}
+            <div class="title">{title}</div>
+        </div>"""
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Comic Search Results</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      background: #111;
+      color: #eee;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      padding: 24px;
+    }}
+    h1 {{
+      text-align: center;
+      margin-bottom: 24px;
+      font-size: 1.4rem;
+      color: #aaa;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 20px;
+    }}
+    .card {{
+      background: #1e1e1e;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #333;
+      transition: transform 0.2s, border-color 0.2s;
+    }}
+    .card:hover {{
+      transform: translateY(-4px);
+      border-color: #e74c3c;
+    }}
+    .card img {{
+      width: 100%;
+      display: block;
+      aspect-ratio: 2/3;
+      object-fit: cover;
+    }}
+    .number {{
+      font-size: 0.75rem;
+      color: #e74c3c;
+      font-weight: 700;
+      padding: 8px 10px 4px;
+      letter-spacing: 0.05em;
+    }}
+    .title {{
+      font-size: 0.78rem;
+      color: #ccc;
+      padding: 4px 10px 10px;
+      line-height: 1.4;
+    }}
+  </style>
+</head>
+<body>
+  <h1>🎨 Comic Covers — enter numbers in your terminal to download</h1>
+  <div class="grid">{cards_html}</div>
+</body>
+</html>"""
+
+    with tempfile.NamedTemporaryFile(
+        mode='w', suffix='.html', delete=False, encoding='utf-8'
+    ) as f:
+        f.write(html)
+        tmp_path = f.name
+
+    webbrowser.open(f'file://{tmp_path}')
+    print("[*] Cover preview opened in your browser.")
 
 def interactive_search(query: str) -> list:
     """
@@ -119,11 +189,12 @@ def interactive_search(query: str) -> list:
         print("[-] No results found.")
         sys.exit(0)
         
+    # Open cover gallery in browser for high-res preview
+    open_cover_preview(all_results)
+
     print("\n--- Search Results ---")
     for idx, (title, url, img_url) in enumerate(all_results, start=1):
-        print(f"\n{idx}. {title}")
-        if img_url:
-            display_image_in_terminal(img_url)
+        print(f"{idx}. {title}")
         
     print("-" * 22)
     print(f"Total found: {len(all_results)} comics.")
