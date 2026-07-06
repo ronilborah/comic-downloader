@@ -429,31 +429,118 @@ def download_file(url: str, dest_folder: str, title: str = None):
     except requests.exceptions.RequestException as e:
         print(f"[!] Failed to download the file: {e}")
 
+def interactive_mode():
+    """
+    Fully interactive mode: guides the user through search → select → download
+    with no flags or arguments needed.
+    """
+    print("=" * 40)
+    print("  🎨  Comic Downloader  ")
+    print("=" * 40)
+    print("  Commands at any prompt:")
+    print("    q / quit  → exit")
+    print("    url <URL> → jump straight to a direct download")
+    print("=" * 40)
+    print()
+
+    while True:
+        # --- Step 1: get query or URL ---
+        try:
+            raw = input("Search for a comic (or 'url <URL>' to download directly): ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\n[-] Exiting.")
+            sys.exit(0)
+
+        if not raw:
+            continue
+
+        if raw.lower() in ('q', 'quit', 'exit'):
+            print("[-] Exiting.")
+            sys.exit(0)
+
+        # Direct URL shortcut
+        if raw.lower().startswith("url "):
+            direct_url = raw[4:].strip()
+            if not direct_url:
+                print("[!] Please provide a URL after 'url'.")
+                continue
+            try:
+                dest = input(f"Download folder [./downloads]: ").strip() or "./downloads"
+            except (KeyboardInterrupt, EOFError):
+                print("\n[-] Exiting.")
+                sys.exit(0)
+            download_file(direct_url, dest)
+            break
+
+        # --- Step 2: search ---
+        query = raw
+        selected_items = interactive_search(query)
+
+        if not selected_items:
+            print("[-] No valid selections made.")
+            again = input("\nSearch again? [Y/n]: ").strip().lower()
+            if again in ('n', 'no', 'q', 'quit'):
+                print("[-] Exiting.")
+                sys.exit(0)
+            continue
+
+        # --- Step 3: destination folder ---
+        try:
+            dest = input(f"\nDownload folder [./downloads]: ").strip() or "./downloads"
+        except (KeyboardInterrupt, EOFError):
+            print("\n[-] Exiting.")
+            sys.exit(0)
+
+        # --- Step 4: download ---
+        print(f"\n[*] Starting download of {len(selected_items)} item(s) to '{dest}'...")
+        for title, target_url, _ in selected_items:
+            download_file(target_url, dest, title=title)
+
+        print("\n[+] All done!")
+        try:
+            again = input("\nSearch for another comic? [y/N]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            sys.exit(0)
+        if again not in ('y', 'yes'):
+            sys.exit(0)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="A CLI tool to download comics. Search or provide a direct URL.")
-    
-    parser.add_argument("url", nargs="?", help="The direct URL of the webpage to scrape (if not searching).")
-    parser.add_argument("-s", "--search", help="Search query to find comics to download.")
-    parser.add_argument("-d", "--dest", default="./downloads", help="Destination folder for the download (default: ./downloads).")
-    
+    parser = argparse.ArgumentParser(
+        description="Comic Downloader — search and download comics from getcomics.org.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python cli.py                    # interactive mode (no args needed!)\n"
+            "  python cli.py -s 'batman'        # search directly\n"
+            "  python cli.py <url>              # download from a direct URL\n"
+            "  python cli.py -s 'batman' -d ~/Comics  # custom download folder\n"
+        )
+    )
+
+    parser.add_argument("url", nargs="?", help="Direct URL of the comic page to download.")
+    parser.add_argument("-s", "--search", metavar="QUERY", help="Search query to find comics.")
+    parser.add_argument("-d", "--dest", default="./downloads", metavar="FOLDER",
+                        help="Destination folder (default: ./downloads).")
+
     args = parser.parse_args()
-    
+
     if args.search:
         selected_items = interactive_search(args.search)
         if not selected_items:
             print("[-] No valid selections made. Exiting.")
             sys.exit(0)
-            
-        print(f"\n[*] Starting bulk download of {len(selected_items)} items...")
+        print(f"\n[*] Starting bulk download of {len(selected_items)} item(s)...")
         for title, target_url, _ in selected_items:
             download_file(target_url, args.dest, title=title)
-            
+
     elif args.url:
         download_file(args.url, args.dest)
-        
+
     else:
-        parser.print_help()
-        print("\n[!] Please provide either a URL or a --search query.")
+        # No arguments → drop into interactive mode
+        interactive_mode()
 
 if __name__ == "__main__":
     main()
