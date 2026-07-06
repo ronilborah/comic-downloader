@@ -21,8 +21,13 @@ from rich.progress import (
 
 console = Console()
 
-HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+HEADERS    = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+CHUNK_SIZE = 65536   # 64 KB — 8× the old default; fewer Python iterations per MB
 HISTORY_FILE = Path.home() / ".comic_downloader_history.json"
+
+# Persistent session: reuses TCP connections across all requests
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
 
 # ── History ────────────────────────────────────────────────────────────────────
 
@@ -373,21 +378,33 @@ def convert_to_pdf(archive_path: str):
 
 # ── Download ───────────────────────────────────────────────────────────────────
 
-def download_file(url: str, dest_folder: str, title: str = None):
+def download_file(
+    url: str,
+    dest_folder: str,
+    title: str = None,
+    progress: Progress = None,
+    task_id=None,
+):
     """
-    Scrape the comic page for a 'Download Now' link, then download the file
-    with a live progress bar. Skips files that already exist in the destination.
+    Scrape the comic page for a 'Download Now' link, then stream the file to disk.
+
+    When *progress* and *task_id* are supplied (concurrent mode), this function
+    updates the shared progress bar instead of creating its own, and routes all
+    console output through progress.console so Rich doesn't corrupt the display.
+    Skips files that already exist in the destination.
     """
     os.makedirs(dest_folder, exist_ok=True)
-
+    out = progress.console if progress else console  # thread-safe output target
     comic_name = title or url
-    console.print(f"\n[*] Fetching: [bold cyan]{comic_name}[/bold cyan]")
+
+    if not progress:
+        console.print(f"\n[*] Fetching: [bold cyan]{comic_name}[/bold cyan]")
 
     try:
-        page = requests.get(url, headers=HEADERS, timeout=10)
+        page = SESSION.get(url, timeout=10)
         page.raise_for_status()
     except requests.exceptions.RequestException as e:
-        console.print(f"[red][!] Failed to fetch page: {e}[/red]")
+        out.print(f"[red][!] Failed to fetch page for '{comic_name}': {e}[/red]")
         return
 
     soup = BeautifulSoup(page.text, 'html.parser')
@@ -410,16 +427,16 @@ def download_file(url: str, dest_folder: str, title: str = None):
                     break
 
     if not download_link:
-        console.print(f"[red][!] Could not find a 'Download Now' link on {url}.[/red]")
+        out.print(f"[red][!] No 'Download Now' link found for '{comic_name}'.[/red]")
         return
 
     full_url = urljoin(url, download_link)
 
     try:
-        with requests.get(full_url, stream=True, headers=HEADERS, timeout=15) as r:
+        with SESSION.get(full_url, stream=True, timeout=30) as r:
             r.raise_for_status()
 
-            # Resolve filename
+            # Resolve filename from Content-Disposition header
             local_filename = None
             cd = r.headers.get('content-disposition', '')
             if cd:
@@ -439,29 +456,47 @@ def download_file(url: str, dest_folder: str, title: str = None):
 
             # Skip already-downloaded files
             if os.path.exists(file_path):
-                console.print(f"[yellow][~] Already exists — skipping:[/yellow] {local_filename}")
+                out.print(f"[yellow][~] Already exists — skipping:[/yellow] {local_filename}")
+                if progress and task_id is not None:
+                    progress.remove_task(task_id)
                 return
 
-            total_size      = int(r.headers.get('content-length', 0)) or None
+            total_size       = int(r.headers.get('content-length', 0)) or None
             downloaded_bytes = 0
 
-            with Progress(
-                TextColumn("[bold cyan]{task.description}", justify="right"),
-                BarColumn(bar_width=None),
-                DownloadColumn(),
-                TransferSpeedColumn(),
-                TimeRemainingColumn(),
-                console=console,
-            ) as progress:
-                task = progress.add_task(local_filename, total=total_size)
+            # Update the pre-created task's total now that we know it
+            if progress and task_id is not None:
+                progress.update(task_id, total=total_size,
+                                description=local_filename[:50])
+
+            def _stream(prog, tid):
+                """Write chunks to disk and advance the progress bar."""
+                nonlocal downloaded_bytes
                 with open(file_path, 'wb') as f:
-                    for chunk in r.iter_content(chunk_size=8192):
+                    for chunk in r.iter_content(chunk_size=CHUNK_SIZE):
                         if chunk:
                             f.write(chunk)
                             downloaded_bytes += len(chunk)
-                            progress.update(task, advance=len(chunk))
+                            if prog and tid is not None:
+                                prog.update(tid, advance=len(chunk))
 
-        console.print(f"[green][+] Downloaded:[/green] {local_filename}")
+            if progress and task_id is not None:
+                # Concurrent mode: use the shared progress panel
+                _stream(progress, task_id)
+            else:
+                # Single-file mode: create a dedicated progress bar
+                with Progress(
+                    TextColumn("[bold cyan]{task.description}", justify="right"),
+                    BarColumn(bar_width=None),
+                    DownloadColumn(),
+                    TransferSpeedColumn(),
+                    TimeRemainingColumn(),
+                    console=console,
+                ) as own_progress:
+                    own_task = own_progress.add_task(local_filename, total=total_size)
+                    _stream(own_progress, own_task)
+
+        out.print(f"[green][+] Downloaded:[/green] {local_filename}")
         add_to_history(
             title=title or local_filename,
             url=url,
@@ -472,7 +507,59 @@ def download_file(url: str, dest_folder: str, title: str = None):
         convert_to_pdf(file_path)
 
     except requests.exceptions.RequestException as e:
-        console.print(f"[red][!] Download failed: {e}[/red]")
+        out.print(f"[red][!] Download failed for '{comic_name}': {e}[/red]")
+
+
+def download_many(items: list, dest_folder: str, max_workers: int = 3):
+    """
+    Download *items* concurrently (up to *max_workers* at a time), showing all
+    progress bars simultaneously in a single Rich panel.
+
+    Falls back to the simple single-file path when only one item is selected.
+    """
+    if len(items) == 1:
+        title, url, _ = items[0]
+        console.print(f"\n[*] Fetching: [bold cyan]{title}[/bold cyan]")
+        download_file(url, dest_folder, title=title)
+        return
+
+    console.print(
+        f"\n[*] Downloading [bold]{len(items)}[/bold] item(s) concurrently "
+        f"([dim]up to {max_workers} at a time[/dim])..."
+    )
+
+    with Progress(
+        TextColumn("[bold cyan]{task.description}", justify="right"),
+        BarColumn(bar_width=None),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+    ) as progress:
+        # Pre-register every task so all labels appear immediately
+        task_map = {
+            (title, url): progress.add_task(
+                (title[:48] + "…") if len(title) > 49 else title,
+                total=None,
+                start=False,
+            )
+            for title, url, _ in items
+        }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {}
+            for title, url, _ in items:
+                tid = task_map[(title, url)]
+                progress.start_task(tid)
+                futures[executor.submit(download_file, url, dest_folder, title, progress, tid)] = title
+
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    progress.console.print(
+                        f"[red][!] Unexpected error for '{futures[future]}': {e}[/red]"
+                    )
 
 # ── Interactive mode ───────────────────────────────────────────────────────────
 
@@ -549,9 +636,7 @@ def interactive_mode():
             console.print("\n[yellow][-] Exiting.[/yellow]")
             sys.exit(0)
 
-        console.print(f"\n[*] Downloading [bold]{len(selected_items)}[/bold] item(s) to [green]{dest}[/green]...")
-        for title, target_url, _ in selected_items:
-            download_file(target_url, dest, title=title)
+        download_many(selected_items, dest)
 
         console.print("\n[bold green][+] All done![/bold green]")
 
@@ -600,9 +685,7 @@ def main():
         if not selected_items:
             console.print("[yellow][-] No valid selections. Exiting.[/yellow]")
             sys.exit(0)
-        console.print(f"\n[*] Downloading [bold]{len(selected_items)}[/bold] item(s)...")
-        for title, target_url, _ in selected_items:
-            download_file(target_url, args.dest, title=title)
+        download_many(selected_items, args.dest)
 
     elif args.url:
         download_file(args.url, args.dest)
