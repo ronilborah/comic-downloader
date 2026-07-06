@@ -11,6 +11,9 @@ import zipfile
 import tempfile
 from pathlib import Path
 from datetime import datetime
+import threading
+import http.server
+import select
 
 from rich.console import Console
 from rich.table import Table
@@ -169,62 +172,551 @@ def search_comics_all(query: str) -> list:
 
     return results
 
-def open_cover_preview(results: list):
-    """Generate an HTML cover gallery and open it in the default browser."""
-    import webbrowser
+# ── Global State for browser selection ─────────────────────────────────────────
+_current_search_results = []
+_current_search_query = ""
+_selected_indices = None
+_selection_event = threading.Event()
 
+class SelectionServerHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        # Suppress request logs to keep terminal clean
+        pass
+
+    def do_GET(self):
+        if self.path == '/':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            html = generate_gallery_html(_current_search_results, _current_search_query)
+            self.wfile.write(html.encode('utf-8'))
+        else:
+            self.send_error(404, "Not Found")
+
+    def do_POST(self):
+        if self.path == '/submit':
+            try:
+                content_length = int(self.headers.get('Content-Length', 0))
+                post_data = self.rfile.read(content_length)
+                data = json.loads(post_data.decode('utf-8'))
+                
+                global _selected_indices
+                _selected_indices = data.get('indices', [])
+                _selection_event.set()
+                
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "success"}).encode('utf-8'))
+            except Exception as e:
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode('utf-8'))
+        else:
+            self.send_error(404, "Not Found")
+
+def generate_gallery_html(results: list, query: str) -> str:
+    """Generate the premium HTML cover selector page."""
     cards_html = ""
     for idx, (title, url, img_url) in enumerate(results, start=1):
-        cover   = img_url or ""
-        img_tag = f'<img src="{cover}" alt="{title}" onerror="this.style.display=\'none\'">'
+        cover = img_url or ""
+        svg_fallback = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300" viewBox="0 0 200 300"><rect width="100%" height="100%" fill="%231e293b"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" font-family="sans-serif" font-size="14" fill="%2364748b">No Cover</text></svg>'
+        img_tag = f'<img src="{cover}" alt="{title}" onerror="this.src=\'{svg_fallback}\'">'
+        
         cards_html += f"""
-        <div class="card">
-            <div class="number">#{idx}</div>
-            {img_tag}
-            <div class="title">{title}</div>
+        <div class="card" data-index="{idx}" onclick="toggleCard(this, {idx})">
+            <div class="number-badge">#{idx}</div>
+            <div class="select-badge">✓</div>
+            <div class="card-img-container">
+                {img_tag}
+            </div>
+            <div class="card-info">
+                <p class="card-title">{title}</p>
+            </div>
         </div>"""
+
+    escaped_query = query.replace('"', '&quot;').replace("'", "&#39;")
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Comic Search Results</title>
+  <title>Comic Selection: {escaped_query}</title>
   <style>
-    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-    body {{
-      background: #111; color: #eee;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-      padding: 24px;
+    :root {{
+      --bg-primary: #0f172a;
+      --bg-secondary: #1e293b;
+      --bg-tertiary: #334155;
+      --accent-color: #3b82f6;
+      --accent-hover: #2563eb;
+      --success-color: #10b981;
+      --success-hover: #059669;
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --border-color: #334155;
+      --card-shadow: 0 10px 15px -3px rgba(0,0,0,0.3), 0 4px 6px -4px rgba(0,0,0,0.3);
     }}
-    h1 {{ text-align:center; margin-bottom:24px; font-size:1.4rem; color:#aaa;
-          letter-spacing:.05em; text-transform:uppercase; }}
-    .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:20px; }}
-    .card {{ background:#1e1e1e; border-radius:10px; overflow:hidden;
-             border:1px solid #333; transition:transform .2s,border-color .2s; }}
-    .card:hover {{ transform:translateY(-4px); border-color:#e74c3c; }}
-    .card img {{ width:100%; display:block; aspect-ratio:2/3; object-fit:cover; }}
-    .number {{ font-size:.75rem; color:#e74c3c; font-weight:700;
-               padding:8px 10px 4px; letter-spacing:.05em; }}
-    .title  {{ font-size:.78rem; color:#ccc; padding:4px 10px 10px; line-height:1.4; }}
+
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    
+    body {{
+      background-color: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }}
+
+    header {{
+      position: sticky;
+      top: 0;
+      background: rgba(15, 23, 42, 0.8);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border-color);
+      padding: 16px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 100;
+      box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);
+    }}
+
+    .logo-container {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }}
+
+    h1 {{
+      font-size: 1.25rem;
+      font-weight: 700;
+      margin: 0;
+      background: linear-gradient(135deg, #60a5fa, #3b82f6);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }}
+
+    .subtitle {{
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+    }}
+
+    .controls {{
+      display: flex;
+      gap: 12px;
+      align-items: center;
+    }}
+
+    .select-count {{
+      font-size: 0.875rem;
+      color: var(--text-secondary);
+      font-weight: 600;
+      margin-right: 8px;
+    }}
+
+    .btn {{
+      background-color: var(--bg-tertiary);
+      color: var(--text-primary);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }}
+
+    .btn:hover {{
+      background-color: #475569;
+      border-color: #475569;
+    }}
+
+    .btn-primary {{
+      background: linear-gradient(135deg, var(--accent-color), #2563eb);
+      border: none;
+    }}
+
+    .btn-primary:hover {{
+      background: linear-gradient(135deg, var(--accent-hover), #1d4ed8);
+    }}
+
+    .btn-primary:disabled {{
+      background: #334155;
+      color: #64748b;
+      cursor: not-allowed;
+    }}
+
+    .container {{
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 24px;
+      flex-grow: 1;
+      width: 100%;
+    }}
+
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 20px;
+    }}
+
+    .card {{
+      background-color: var(--bg-secondary);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      overflow: hidden;
+      position: relative;
+      cursor: pointer;
+      transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.2s ease, box-shadow 0.2s ease;
+      box-shadow: var(--card-shadow);
+    }}
+
+    .card:hover {{
+      transform: translateY(-4px);
+      border-color: var(--accent-color);
+      box-shadow: 0 20px 25px -5px rgba(0,0,0,0.4), 0 8px 10px -6px rgba(0,0,0,0.4);
+    }}
+
+    .card.selected {{
+      border-color: var(--success-color);
+      box-shadow: 0 0 0 2px var(--success-color), 0 20px 25px -5px rgba(0,0,0,0.4);
+    }}
+
+    .card-img-container {{
+      position: relative;
+      width: 100%;
+      aspect-ratio: 2/3;
+      background-color: #0f172a;
+    }}
+
+    .card img {{
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }}
+
+    .number-badge {{
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      background: rgba(15, 23, 42, 0.75);
+      backdrop-filter: blur(4px);
+      color: var(--text-primary);
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color);
+    }}
+
+    .select-badge {{
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      background: var(--success-color);
+      color: white;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.875rem;
+      font-weight: 700;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+      opacity: 0;
+      transform: scale(0.8);
+      transition: all 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }}
+
+    .card.selected .select-badge {{
+      opacity: 1;
+      transform: scale(1);
+    }}
+
+    .card-info {{
+      padding: 12px;
+    }}
+
+    .card-title {{
+      font-size: 0.8rem;
+      font-weight: 600;
+      line-height: 1.4;
+      color: var(--text-primary);
+      margin: 0;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }}
+
+    /* Modal styling */
+    .modal-backdrop {{
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: rgba(15, 23, 42, 0.7);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      z-index: 1000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }}
+
+    .modal-backdrop.open {{
+      opacity: 1;
+      pointer-events: auto;
+    }}
+
+    .modal {{
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-color);
+      border-radius: 16px;
+      width: 90%;
+      max-width: 500px;
+      max-height: 80vh;
+      box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5);
+      display: flex;
+      flex-direction: column;
+      transform: scale(0.95);
+      transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }}
+
+    .modal-backdrop.open .modal {{
+      transform: scale(1);
+    }}
+
+    .modal-header {{
+      padding: 20px 24px 16px;
+      border-bottom: 1px solid var(--border-color);
+    }}
+
+    .modal-title {{
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }}
+
+    .modal-body {{
+      padding: 20px 24px;
+      overflow-y: auto;
+      flex-grow: 1;
+    }}
+
+    .selected-list {{
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }}
+
+    .selected-list li {{
+      padding: 10px 14px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      font-size: 0.85rem;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }}
+
+    .modal-footer {{
+      padding: 16px 24px 20px;
+      border-top: 1px solid var(--border-color);
+      display: flex;
+      justify-content: flex-end;
+      gap: 12px;
+    }}
   </style>
 </head>
 <body>
-  <h1>🎨 Comic Covers — enter numbers in your terminal to download</h1>
-  <div class="grid">{cards_html}</div>
+  <header>
+    <div class="logo-container">
+      <h1>🎨 Comic Covers Selection</h1>
+      <div class="subtitle">Search: "{escaped_query}"</div>
+    </div>
+    <div class="controls">
+      <span class="select-count" id="select-count">0 of {len(results)} selected</span>
+      <button class="btn" onclick="selectAll()">Select All</button>
+      <button class="btn" onclick="clearSelection()">Clear</button>
+      <button class="btn btn-primary" id="download-btn" disabled onclick="openConfirmation()">Download Selected</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <div class="grid">{cards_html}</div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 class="modal-title">Confirm Download</h2>
+      </div>
+      <div class="modal-body">
+        <p style="margin-bottom: 16px; color: var(--text-secondary); font-size: 0.9rem;">You have selected the following comics to download. Please confirm to proceed:</p>
+        <ul class="selected-list" id="selected-list"></ul>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="cancel-btn" onclick="closeConfirmation()">Cancel / Edit</button>
+        <button class="btn btn-primary" id="confirm-btn" onclick="confirmDownload()">Confirm & Download</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const selectedIndices = new Set();
+    const totalResults = {len(results)};
+
+    function updateHeader() {{
+      const count = selectedIndices.size;
+      document.getElementById('select-count').innerText = `${{count}} of ${{totalResults}} selected`;
+      document.getElementById('download-btn').disabled = count === 0;
+    }}
+
+    function toggleCard(cardElement, index) {{
+      if (selectedIndices.has(index)) {{
+        selectedIndices.delete(index);
+        cardElement.classList.remove('selected');
+      }} else {{
+        selectedIndices.add(index);
+        cardElement.classList.add('selected');
+      }}
+      updateHeader();
+    }}
+
+    function selectAll() {{
+      const cards = document.querySelectorAll('.card');
+      cards.forEach(card => {{
+        const idx = parseInt(card.dataset.index);
+        selectedIndices.add(idx);
+        card.classList.add('selected');
+      }});
+      updateHeader();
+    }}
+
+    function clearSelection() {{
+      const cards = document.querySelectorAll('.card');
+      cards.forEach(card => {{
+        const idx = parseInt(card.dataset.index);
+        selectedIndices.delete(idx);
+        card.classList.remove('selected');
+      }});
+      updateHeader();
+    }}
+
+    const modalBackdrop = document.getElementById('modal-backdrop');
+    const selectedList = document.getElementById('selected-list');
+
+    function openConfirmation() {{
+      if (selectedIndices.size === 0) return;
+      
+      selectedList.innerHTML = '';
+      const sorted = Array.from(selectedIndices).sort((a,b) => a-b);
+      sorted.forEach(idx => {{
+        const card = document.querySelector(`.card[data-index="${{idx}}"]`);
+        const title = card.querySelector('.card-title').innerText;
+        const li = document.createElement('li');
+        li.innerText = `#${{idx}} - ${{title}}`;
+        selectedList.appendChild(li);
+      }});
+      
+      modalBackdrop.classList.add('open');
+    }}
+
+    function closeConfirmation() {{
+      modalBackdrop.classList.remove('open');
+    }}
+
+    function confirmDownload() {{
+      const sorted = Array.from(selectedIndices).sort((a,b) => a-b);
+      
+      const confirmBtn = document.getElementById('confirm-btn');
+      confirmBtn.disabled = true;
+      confirmBtn.innerText = 'Sending...';
+      
+      fetch('/submit', {{
+        method: 'POST',
+        headers: {{
+          'Content-Type': 'application/json',
+        }},
+        body: JSON.stringify({{ indices: sorted }}),
+      }})
+      .then(response => response.json())
+      .then(data => {{
+        if (data.status === 'success') {{
+          document.querySelector('.modal-body').innerHTML = `
+            <div style="text-align: center; padding: 20px;">
+              <div style="font-size: 3rem; color: var(--success-color); margin-bottom: 12px;">✓</div>
+              <h3>Selection Confirmed!</h3>
+              <p style="color: var(--text-secondary); margin-top: 8px;">Please return to your terminal to continue the download.</p>
+            </div>
+          `;
+          document.getElementById('cancel-btn').style.display = 'none';
+          confirmBtn.innerText = 'Close Tab';
+          confirmBtn.disabled = false;
+          confirmBtn.onclick = () => window.close();
+        }} else {{
+          alert('Error sending selection. Please try again.');
+          confirmBtn.disabled = false;
+          confirmBtn.innerText = 'Confirm & Download';
+        }}
+      }})
+      .catch(err => {{
+        console.error(err);
+        alert('Error connecting to terminal. Is your Python process still running?');
+        confirmBtn.disabled = false;
+        confirmBtn.innerText = 'Confirm & Download';
+      }});
+    }}
+  </script>
 </body>
 </html>"""
+    return html
 
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.html', delete=False, encoding='utf-8') as f:
-        f.write(html)
-        tmp_path = f.name
-
-    webbrowser.open(f'file://{tmp_path}')
-    console.print("[dim][*] Cover preview opened in your browser.[/dim]")
+def start_selection_server(results: list, query: str):
+    """Starts the selection HTTP server in a background thread and returns the port & server object."""
+    global _current_search_results, _current_search_query, _selected_indices, _selection_event
+    _current_search_results = results
+    _current_search_query = query
+    _selected_indices = None
+    _selection_event.clear()
+    
+    server = http.server.HTTPServer(('127.0.0.1', 0), SelectionServerHandler)
+    port = server.server_address[1]
+    
+    def run_server():
+        try:
+            server.serve_forever()
+        except Exception:
+            pass
+        finally:
+            server.server_close()
+            
+    thread = threading.Thread(target=run_server, daemon=True)
+    thread.start()
+    return port, server
 
 def interactive_search(query: str) -> list:
     """
     Run the full search → display → selection flow for a given query.
-    Returns the list of selected (title, url, img_url) tuples.
+    Allows selection via browser or terminal.
     """
     all_results = search_comics_all(query)
 
@@ -232,63 +724,112 @@ def interactive_search(query: str) -> list:
         console.print("[yellow][-] No results found.[/yellow]")
         return []
 
-    open_cover_preview(all_results)
-
+    # Start selection server
+    port, server = start_selection_server(all_results, query)
+    browser_url = f"http://127.0.0.1:{port}/"
+    
+    import webbrowser
+    webbrowser.open(browser_url)
+    
+    console.print(f"[dim][*] Web selection gallery opened at {browser_url}[/dim]")
+    
     console.print()
     console.rule("[bold]Search Results[/bold]")
     for idx, (title, url, _) in enumerate(all_results, start=1):
         console.print(f"  [dim]{idx:>3}.[/dim] {title}")
     console.rule(style="dim")
-    console.print(f"[bold]{len(all_results)}[/bold] comics found. "
-                  "Select by number, range, or [cyan]all[/cyan]. "
-                  "Type [red]q[/red] to cancel.")
+    
+    console.print(f"[bold]{len(all_results)}[/bold] comics found.")
+    console.print("Select by clicking covers in the browser, OR enter numbers in the terminal.")
+    console.print("Selection syntax: [cyan]1[/cyan], [cyan]1,3[/cyan], [cyan]1-4[/cyan], or [cyan]all[/cyan]. Type [red]q[/red] to cancel.")
+    console.print("[dim]Waiting for selection (press Enter here to type terminal selection)...[/dim]")
 
-    while True:
-        try:
-            choice = input("\nSelection: ").strip().lower()
-        except (KeyboardInterrupt, EOFError):
-            console.print("\n[yellow][-] Cancelled.[/yellow]")
-            sys.exit(0)
+    selected_items = None
+    
+    try:
+        while True:
+            # Check browser selection
+            if _selection_event.wait(timeout=0.1):
+                if _selected_indices is not None:
+                    selected_items = []
+                    for idx in _selected_indices:
+                        if 1 <= idx <= len(all_results):
+                            selected_items.append(all_results[idx - 1])
+                    
+                    if selected_items:
+                        console.print(f"\n[green][+] Selection received from browser: {len(selected_items)} item(s)[/green]")
+                        break
+                _selection_event.clear()
+            
+            # Check terminal stdin
+            try:
+                r, _, _ = select.select([sys.stdin], [], [], 0.0)
+                stdin_ready = bool(r)
+            except Exception:
+                stdin_ready = False
+                
+            if stdin_ready:
+                line = sys.stdin.readline()
+                if not line:
+                    # EOF
+                    console.print("\n[yellow][-] Cancelled.[/yellow]")
+                    sys.exit(0)
+                choice = line.strip().lower()
+                if not choice:
+                    continue
+                if choice in ('q', 'quit', 'exit'):
+                    console.print("[yellow][-] Cancelled.[/yellow]")
+                    sys.exit(0)
+                if choice == 'all':
+                    selected_items = all_results
+                    break
+                
+                # Parse manual indices
+                selected_indices, valid = set(), True
+                for part in choice.split(','):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if '-' in part:
+                        try:
+                            s, e = map(int, part.split('-', 1))
+                            selected_indices.update(range(s, e + 1))
+                        except ValueError:
+                            console.print(f"[red][!] Invalid range: {part}[/red]")
+                            valid = False
+                    elif part.isdigit():
+                        selected_indices.add(int(part))
+                    else:
+                        console.print(f"[red][!] Invalid input: {part}[/red]")
+                        valid = False
 
-        if not choice:
-            continue
-        if choice in ('q', 'quit', 'exit'):
-            console.print("[yellow][-] Cancelled.[/yellow]")
-            sys.exit(0)
-        if choice == 'all':
-            return all_results
+                if not valid:
+                    continue
 
-        # Parse "1", "1,3", "1-4", combinations
-        selected_indices, valid = set(), True
-        for part in choice.split(','):
-            part = part.strip()
-            if not part:
-                continue
-            if '-' in part:
-                try:
-                    s, e = map(int, part.split('-', 1))
-                    selected_indices.update(range(s, e + 1))
-                except ValueError:
-                    console.print(f"[red][!] Invalid range: {part}[/red]")
-                    valid = False
-            elif part.isdigit():
-                selected_indices.add(int(part))
-            else:
-                console.print(f"[red][!] Invalid input: {part}[/red]")
-                valid = False
+                selected_items = []
+                for idx in sorted(selected_indices):
+                    if 1 <= idx <= len(all_results):
+                        selected_items.append(all_results[idx - 1])
+                    else:
+                        console.print(f"[red][!] Index {idx} is out of range.[/red]")
 
-        if not valid:
-            continue
-
-        selected_items = []
-        for idx in sorted(selected_indices):
-            if 1 <= idx <= len(all_results):
-                selected_items.append(all_results[idx - 1])
-            else:
-                console.print(f"[red][!] Index {idx} is out of range.[/red]")
-
-        if selected_items:
-            return selected_items
+                if selected_items:
+                    # Confirm selection
+                    console.print(f"\nSelected {len(selected_items)} item(s):")
+                    for item in selected_items:
+                        console.print(f"  - {item[0]}")
+                    try:
+                        confirm = input("Confirm selection for download? [Y/n]: ").strip().lower()
+                    except (KeyboardInterrupt, EOFError):
+                        console.print("\n[yellow][-] Cancelled.[/yellow]")
+                        sys.exit(0)
+                    if confirm in ('', 'y', 'yes'):
+                        break
+                    else:
+                        console.print("[yellow][-] Selection cleared. Please select again (browser or terminal).[/yellow]")
+                        selected_items = None
+    finally:
+        server.shutdown()
 
 # ── Filename / PDF helpers ─────────────────────────────────────────────────────
 
