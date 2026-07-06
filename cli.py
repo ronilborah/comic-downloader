@@ -1,5 +1,6 @@
 import argparse
 import os
+import json
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
@@ -9,95 +10,167 @@ import concurrent.futures
 import zipfile
 import tempfile
 from pathlib import Path
+from datetime import datetime
+
+from rich.console import Console
+from rich.table import Table
+from rich.progress import (
+    Progress, BarColumn, DownloadColumn,
+    TransferSpeedColumn, TimeRemainingColumn, TextColumn
+)
+
+console = Console()
 
 HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+HISTORY_FILE = Path.home() / ".comic_downloader_history.json"
+
+# ── History ────────────────────────────────────────────────────────────────────
+
+def load_history() -> list:
+    """Load download history from disk."""
+    if HISTORY_FILE.exists():
+        try:
+            return json.loads(HISTORY_FILE.read_text(encoding='utf-8'))
+        except Exception:
+            return []
+    return []
+
+def save_history(history: list):
+    """Persist history to disk."""
+    try:
+        HISTORY_FILE.write_text(json.dumps(history, indent=2), encoding='utf-8')
+    except Exception as e:
+        console.print(f"[yellow][!] Could not save history: {e}[/yellow]")
+
+def add_to_history(title: str, url: str, filename: str, dest: str, size_bytes: int):
+    """Append a completed download entry to history."""
+    history = load_history()
+    history.append({
+        "title":   title,
+        "url":     url,
+        "filename": filename,
+        "dest":    dest,
+        "date":    datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "size_mb": round(size_bytes / 1_048_576, 2) if size_bytes else 0,
+    })
+    save_history(history)
+
+def show_history(limit: int = 30):
+    """Display the last N downloads in a rich table."""
+    history = load_history()
+    if not history:
+        console.print("[yellow]No download history yet.[/yellow]")
+        return
+
+    recent = list(reversed(history))[:limit]
+
+    table = Table(title="📚  Past Downloads", show_lines=True, border_style="dim")
+    table.add_column("#",        style="dim",     width=4,  justify="right")
+    table.add_column("Title",    style="cyan",    no_wrap=False)
+    table.add_column("File",     style="green",   no_wrap=True)
+    table.add_column("Size",     style="magenta", justify="right")
+    table.add_column("Date",     style="yellow")
+
+    for i, entry in enumerate(recent, start=1):
+        table.add_row(
+            str(i),
+            entry.get("title",    "—"),
+            entry.get("filename", "—"),
+            f"{entry.get('size_mb', 0):.1f} MB",
+            entry.get("date",     "—"),
+        )
+
+    console.print(table)
+    console.print(
+        f"[dim]Showing last {len(recent)} of {len(history)} downloads. "
+        f"History file: {HISTORY_FILE}[/dim]"
+    )
+
+def clear_history():
+    """Wipe all download history."""
+    save_history([])
+    console.print("[green][+] History cleared.[/green]")
+
+# ── Search / parsing ───────────────────────────────────────────────────────────
 
 def parse_articles(soup) -> list:
-    """Helper to extract comic titles and links from a soup object."""
+    """Extract comic titles, links, and cover images from a soup object."""
     results = []
     for article in soup.find_all('article'):
-        h1 = article.find('h1')
+        h1      = article.find('h1')
         img_tag = article.find('img')
-        
+
         img_url = None
         if img_tag:
             img_url = img_tag.get('data-src') or img_tag.get('src')
-            
+
         if h1:
             a_tag = h1.find('a')
             if a_tag and a_tag.has_attr('href'):
-                title = a_tag.text.strip()
-                link = a_tag['href']
-                results.append((title, link, img_url))
+                results.append((a_tag.text.strip(), a_tag['href'], img_url))
     return results
 
 def fetch_single_page_results(query: str, page: int) -> list:
-    """Fetches and parses a single search page."""
-    search_url = f"https://getcomics.org/page/{page}/?s={requests.utils.quote(query)}"
+    """Fetch and parse one search-result page."""
+    url = f"https://getcomics.org/page/{page}/?s={requests.utils.quote(query)}"
     try:
-        response = requests.get(search_url, headers=HEADERS, timeout=15)
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, 'html.parser')
-        return parse_articles(soup)
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        r.raise_for_status()
+        return parse_articles(BeautifulSoup(r.text, 'html.parser'))
     except Exception:
         return []
 
 def search_comics_all(query: str) -> list:
     """
-    Searches getcomics.org for the given query.
-    Finds the total number of pagination pages and fetches them all concurrently.
+    Search getcomics.org and return all results across every pagination page,
+    fetching pages 2+ concurrently.
     """
-    print(f"[*] Fetching page 1 for '{query}'...")
+    console.print(f"[*] Searching for [bold cyan]{query!r}[/bold cyan]...")
     first_url = f"https://getcomics.org/?s={requests.utils.quote(query)}"
-    
+
     try:
         response = requests.get(first_url, headers=HEADERS, timeout=15)
         response.raise_for_status()
     except requests.exceptions.RequestException as e:
-        print(f"[!] Failed to fetch search results: {e}")
+        console.print(f"[red][!] Failed to fetch search results: {e}[/red]")
         sys.exit(1)
-        
-    soup = BeautifulSoup(response.text, 'html.parser')
+
+    soup    = BeautifulSoup(response.text, 'html.parser')
     results = parse_articles(soup)
-    
-    # Try to find the max page number from pagination links
+
+    # Detect total page count
     max_page = 1
-    page_numbers = soup.find_all('a', class_='page-numbers')
-    for a in page_numbers:
+    for a in soup.find_all('a', class_='page-numbers'):
         text = a.text.replace(',', '').strip()
         if text.isdigit():
             max_page = max(max_page, int(text))
-            
+
     if max_page > 1:
-        print(f"[*] Found {max_page} total pages. Fetching remaining pages in the background...")
-        # Use ThreadPoolExecutor to fetch the rest concurrently
-        # Using 8 workers to balance speed and avoiding rate limits
+        console.print(f"[*] Found [bold]{max_page}[/bold] pages — fetching remaining pages...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
-            future_to_page = {
-                executor.submit(fetch_single_page_results, query, p): p 
+            futures = {
+                executor.submit(fetch_single_page_results, query, p): p
                 for p in range(2, max_page + 1)
             }
-            
             completed = 0
-            for future in concurrent.futures.as_completed(future_to_page):
+            for future in concurrent.futures.as_completed(futures):
                 completed += 1
                 try:
-                    page_results = future.result()
-                    results.extend(page_results)
+                    results.extend(future.result())
                     print(f"\r[*] Fetched {completed}/{max_page - 1} additional pages...", end="", flush=True)
                 except Exception:
                     pass
-        print()  # Newline after progress bar
-        
+        print()
+
     return results
 
 def open_cover_preview(results: list):
-    """Generates an HTML cover gallery and opens it in the default browser."""
+    """Generate an HTML cover gallery and open it in the default browser."""
     import webbrowser
 
     cards_html = ""
     for idx, (title, url, img_url) in enumerate(results, start=1):
-        cover = img_url if img_url else ""
+        cover   = img_url or ""
         img_tag = f'<img src="{cover}" alt="{title}" onerror="this.style.display=\'none\'">'
         cards_html += f"""
         <div class="card">
@@ -114,54 +187,20 @@ def open_cover_preview(results: list):
   <style>
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     body {{
-      background: #111;
-      color: #eee;
+      background: #111; color: #eee;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       padding: 24px;
     }}
-    h1 {{
-      text-align: center;
-      margin-bottom: 24px;
-      font-size: 1.4rem;
-      color: #aaa;
-      letter-spacing: 0.05em;
-      text-transform: uppercase;
-    }}
-    .grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-      gap: 20px;
-    }}
-    .card {{
-      background: #1e1e1e;
-      border-radius: 10px;
-      overflow: hidden;
-      border: 1px solid #333;
-      transition: transform 0.2s, border-color 0.2s;
-    }}
-    .card:hover {{
-      transform: translateY(-4px);
-      border-color: #e74c3c;
-    }}
-    .card img {{
-      width: 100%;
-      display: block;
-      aspect-ratio: 2/3;
-      object-fit: cover;
-    }}
-    .number {{
-      font-size: 0.75rem;
-      color: #e74c3c;
-      font-weight: 700;
-      padding: 8px 10px 4px;
-      letter-spacing: 0.05em;
-    }}
-    .title {{
-      font-size: 0.78rem;
-      color: #ccc;
-      padding: 4px 10px 10px;
-      line-height: 1.4;
-    }}
+    h1 {{ text-align:center; margin-bottom:24px; font-size:1.4rem; color:#aaa;
+          letter-spacing:.05em; text-transform:uppercase; }}
+    .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:20px; }}
+    .card {{ background:#1e1e1e; border-radius:10px; overflow:hidden;
+             border:1px solid #333; transition:transform .2s,border-color .2s; }}
+    .card:hover {{ transform:translateY(-4px); border-color:#e74c3c; }}
+    .card img {{ width:100%; display:block; aspect-ratio:2/3; object-fit:cover; }}
+    .number {{ font-size:.75rem; color:#e74c3c; font-weight:700;
+               padding:8px 10px 4px; letter-spacing:.05em; }}
+    .title  {{ font-size:.78rem; color:#ccc; padding:4px 10px 10px; line-height:1.4; }}
   </style>
 </head>
 <body>
@@ -170,149 +209,143 @@ def open_cover_preview(results: list):
 </body>
 </html>"""
 
-    with tempfile.NamedTemporaryFile(
-        mode='w', suffix='.html', delete=False, encoding='utf-8'
-    ) as f:
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.html', delete=False, encoding='utf-8') as f:
         f.write(html)
         tmp_path = f.name
 
     webbrowser.open(f'file://{tmp_path}')
-    print("[*] Cover preview opened in your browser.")
+    console.print("[dim][*] Cover preview opened in your browser.[/dim]")
 
 def interactive_search(query: str) -> list:
     """
-    Handles fetching all pages of results and user interactive selection.
+    Run the full search → display → selection flow for a given query.
+    Returns the list of selected (title, url, img_url) tuples.
     """
     all_results = search_comics_all(query)
-    
+
     if not all_results:
-        print("[-] No results found.")
-        sys.exit(0)
-        
-    # Open cover gallery in browser for high-res preview
+        console.print("[yellow][-] No results found.[/yellow]")
+        return []
+
     open_cover_preview(all_results)
 
-    print("\n--- Search Results ---")
-    for idx, (title, url, img_url) in enumerate(all_results, start=1):
-        print(f"{idx}. {title}")
-        
-    print("-" * 22)
-    print(f"Total found: {len(all_results)} comics.")
-    print("Enter numbers to download (e.g. '1', '1,3', '1-4', 'all').")
-    print("Type 'q' or 'quit' to cancel.")
-    
+    console.print()
+    console.rule("[bold]Search Results[/bold]")
+    for idx, (title, url, _) in enumerate(all_results, start=1):
+        console.print(f"  [dim]{idx:>3}.[/dim] {title}")
+    console.rule(style="dim")
+    console.print(f"[bold]{len(all_results)}[/bold] comics found. "
+                  "Select by number, range, or [cyan]all[/cyan]. "
+                  "Type [red]q[/red] to cancel.")
+
     while True:
-        choice = input("\nSelection: ").strip().lower()
-        
+        try:
+            choice = input("\nSelection: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            console.print("\n[yellow][-] Cancelled.[/yellow]")
+            sys.exit(0)
+
         if not choice:
             continue
-                
-        if choice in ['q', 'quit', 'exit']:
-            print("[-] Exiting.")
+        if choice in ('q', 'quit', 'exit'):
+            console.print("[yellow][-] Cancelled.[/yellow]")
             sys.exit(0)
-            
         if choice == 'all':
             return all_results
-            
-        # Parse numeric selection
-        selected_indices = set()
-        parts = choice.split(',')
-        valid = True
-        
-        for part in parts:
+
+        # Parse "1", "1,3", "1-4", combinations
+        selected_indices, valid = set(), True
+        for part in choice.split(','):
             part = part.strip()
             if not part:
                 continue
             if '-' in part:
                 try:
-                    start, end = map(int, part.split('-'))
-                    selected_indices.update(range(start, end + 1))
+                    s, e = map(int, part.split('-', 1))
+                    selected_indices.update(range(s, e + 1))
                 except ValueError:
-                    print(f"[!] Invalid range format: {part}")
+                    console.print(f"[red][!] Invalid range: {part}[/red]")
                     valid = False
             elif part.isdigit():
                 selected_indices.add(int(part))
             else:
-                print(f"[!] Invalid input: {part}")
+                console.print(f"[red][!] Invalid input: {part}[/red]")
                 valid = False
-                
+
         if not valid:
             continue
-                
+
         selected_items = []
         for idx in sorted(selected_indices):
             if 1 <= idx <= len(all_results):
                 selected_items.append(all_results[idx - 1])
             else:
-                print(f"[!] Index {idx} is out of range.")
-                
+                console.print(f"[red][!] Index {idx} is out of range.[/red]")
+
         if selected_items:
             return selected_items
 
+# ── Filename / PDF helpers ─────────────────────────────────────────────────────
+
 def sanitize_filename(name: str) -> str:
-    """Removes invalid characters from filenames."""
+    """Remove characters that are invalid in filenames."""
     return re.sub(r'[\\/*?:"<>|]', "", name).strip()
 
 def convert_to_pdf(archive_path: str):
+    """Convert a CBZ/CBR/ZIP archive to a PDF, then delete the original."""
     archive_path = Path(archive_path)
     ext = archive_path.suffix.lower()
-    if ext not in ['.zip', '.cbz', '.cbr', '.rar']:
+    if ext not in ('.zip', '.cbz', '.cbr', '.rar'):
         return
 
-    print(f"[*] Processing archive: {archive_path.name}")
-    
+    console.print(f"[*] Converting [bold]{archive_path.name}[/bold] to PDF...")
+
     try:
         from PIL import Image
     except ImportError:
-        print("[!] Pillow is required for PDF conversion. Please run: pip install Pillow")
+        console.print("[red][!] Pillow is required for PDF conversion. Run: pip install Pillow[/red]")
         return
 
     with tempfile.TemporaryDirectory() as temp_dir:
-        # Extraction
-        if ext in ['.zip', '.cbz']:
+        if ext in ('.zip', '.cbz'):
             try:
                 with zipfile.ZipFile(archive_path, 'r') as zf:
                     zf.extractall(temp_dir)
             except Exception as e:
-                print(f"[!] Failed to extract {archive_path.name}: {e}")
+                console.print(f"[red][!] Failed to extract {archive_path.name}: {e}[/red]")
                 return
-        elif ext in ['.cbr', '.rar']:
+        elif ext in ('.cbr', '.rar'):
             try:
-                import rarfile
-                import shutil
+                import rarfile, shutil
                 if shutil.which("unar"):
                     rarfile.UNRAR_TOOL = "unar"
                 with rarfile.RarFile(archive_path, 'r') as rf:
                     rf.extractall(temp_dir)
             except ImportError:
-                print("[!] rarfile is required for .cbr support. Please run: pip install rarfile")
+                console.print("[red][!] rarfile required for .cbr. Run: pip install rarfile[/red]")
                 return
             except Exception as e:
-                print(f"[!] Failed to extract {archive_path.name}: {e}")
+                console.print(f"[red][!] Failed to extract {archive_path.name}: {e}[/red]")
                 return
 
-        # Find images
         image_files = []
-        for root, dirs, files in os.walk(temp_dir):
+        for root, _, files in os.walk(temp_dir):
             for file in files:
                 if file.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')):
                     image_files.append(os.path.join(root, file))
-        
+
         if not image_files:
-            print("[!] No images found in the archive.")
+            console.print("[red][!] No images found in archive.[/red]")
             return
 
-        # Sort images alphanumerically
         def natural_sort_key(s):
-            return [int(text) if text.isdigit() else text.lower()
-                    for text in re.split('([0-9]+)', s)]
-        
+            return [int(t) if t.isdigit() else t.lower() for t in re.split('([0-9]+)', s)]
+
         image_files.sort(key=natural_sort_key)
-        
-        print(f"[*] Compiling {len(image_files)} images into PDF...")
+        console.print(f"[dim][*] Compiling {len(image_files)} images into PDF...[/dim]")
+
         try:
-            images = []
-            first_image = None
+            images, first_image = [], None
             for img_path in image_files:
                 img = Image.open(img_path)
                 if img.mode != 'RGB':
@@ -321,63 +354,53 @@ def convert_to_pdf(archive_path: str):
                     first_image = img
                 else:
                     images.append(img)
-            
+
             pdf_path = archive_path.with_suffix('.pdf')
             if first_image:
-                first_image.save(
-                    pdf_path, 
-                    "PDF", 
-                    resolution=100.0, 
-                    save_all=True, 
-                    append_images=images
-                )
-                print(f"[+] Created PDF: {pdf_path.name}")
-                
-                # Cleanup images in memory
+                first_image.save(pdf_path, "PDF", resolution=100.0,
+                                 save_all=True, append_images=images)
+                console.print(f"[green][+] PDF created:[/green] {pdf_path.name}")
                 first_image.close()
                 for img in images:
                     img.close()
-                    
-                # Delete original archive
                 try:
                     os.remove(archive_path)
-                    print(f"[*] Deleted original archive: {archive_path.name}")
+                    console.print(f"[dim][*] Deleted original archive: {archive_path.name}[/dim]")
                 except Exception as e:
-                    print(f"[!] Could not delete original archive: {e}")
+                    console.print(f"[yellow][!] Could not delete archive: {e}[/yellow]")
         except Exception as e:
-            print(f"[!] Failed to create PDF: {e}")
+            console.print(f"[red][!] Failed to create PDF: {e}[/red]")
+
+# ── Download ───────────────────────────────────────────────────────────────────
 
 def download_file(url: str, dest_folder: str, title: str = None):
     """
-    Scrapes the given URL for a 'Download Now' link and downloads the file.
+    Scrape the comic page for a 'Download Now' link, then download the file
+    with a live progress bar. Skips files that already exist in the destination.
     """
-    if not os.path.exists(dest_folder):
-        os.makedirs(dest_folder)
-        
-    comic_name = title if title else url
-    print(f"\n[*] Fetching page for: {comic_name}")
-    
+    os.makedirs(dest_folder, exist_ok=True)
+
+    comic_name = title or url
+    console.print(f"\n[*] Fetching: [bold cyan]{comic_name}[/bold cyan]")
+
     try:
-        response = requests.get(url, headers=HEADERS, timeout=10)
-        response.raise_for_status()
+        page = requests.get(url, headers=HEADERS, timeout=10)
+        page.raise_for_status()
     except requests.exceptions.RequestException as e:
-        print(f"[!] Failed to fetch the page: {e}")
+        console.print(f"[red][!] Failed to fetch page: {e}[/red]")
         return
-    
-    soup = BeautifulSoup(response.text, 'html.parser')
-    
-    # Generic logic to find a download link
+
+    soup = BeautifulSoup(page.text, 'html.parser')
+
+    # Find the download link
     download_link = None
-    
-    # Check anchor text and title attributes
     for a_tag in soup.find_all('a', href=True):
-        text = a_tag.text.lower()
+        text       = a_tag.text.lower()
         title_attr = a_tag.get('title', '').lower()
         if 'download now' in text or 'download now' in title_attr:
             download_link = a_tag['href']
             break
-            
-    # Check for image buttons acting as download links
+
     if not download_link:
         for img in soup.find_all('img'):
             if 'download' in img.get('alt', '').lower():
@@ -385,126 +408,162 @@ def download_file(url: str, dest_folder: str, title: str = None):
                 if parent and parent.has_attr('href'):
                     download_link = parent['href']
                     break
-                    
+
     if not download_link:
-        print(f"[!] Could not find a 'Download Now' link on {url}.")
+        console.print(f"[red][!] Could not find a 'Download Now' link on {url}.[/red]")
         return
-        
+
     full_url = urljoin(url, download_link)
-    print(f"[*] Found download link: {full_url}")
-    
-    print(f"[*] Resolving and downloading file...")
+
     try:
-        # Stream the request to get headers without downloading everything into memory
         with requests.get(full_url, stream=True, headers=HEADERS, timeout=15) as r:
             r.raise_for_status()
-            
-            # Determine filename from Content-Disposition header
+
+            # Resolve filename
             local_filename = None
-            content_disposition = r.headers.get('content-disposition')
-            if content_disposition:
-                fname_match = re.findall(r'filename="?([^"]+)"?', content_disposition)
-                if fname_match:
-                    local_filename = fname_match[0]
-            
-            # Fallback filename if not provided by header
+            cd = r.headers.get('content-disposition', '')
+            if cd:
+                m = re.findall(r'filename="?([^"]+)"?', cd)
+                if m:
+                    local_filename = m[0]
+
             if not local_filename:
-                if title:
-                    local_filename = sanitize_filename(title) + ".cbz"
-                else:
-                    # Fallback to URL part
-                    local_filename = full_url.split('/')[-1]
-                    if not local_filename or '?' in local_filename:
-                        local_filename = 'downloaded_file.cbz'
-                        
+                local_filename = (
+                    sanitize_filename(title) + ".cbz" if title
+                    else full_url.split('/')[-1] or 'downloaded_file.cbz'
+                )
+                if '?' in local_filename:
+                    local_filename = 'downloaded_file.cbz'
+
             file_path = os.path.join(dest_folder, local_filename)
-            print(f"[*] Saving to: {file_path}")
-            
-            with open(file_path, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-        print("[+] Download completed successfully!")
+
+            # Skip already-downloaded files
+            if os.path.exists(file_path):
+                console.print(f"[yellow][~] Already exists — skipping:[/yellow] {local_filename}")
+                return
+
+            total_size      = int(r.headers.get('content-length', 0)) or None
+            downloaded_bytes = 0
+
+            with Progress(
+                TextColumn("[bold cyan]{task.description}", justify="right"),
+                BarColumn(bar_width=None),
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                TimeRemainingColumn(),
+                console=console,
+            ) as progress:
+                task = progress.add_task(local_filename, total=total_size)
+                with open(file_path, 'wb') as f:
+                    for chunk in r.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded_bytes += len(chunk)
+                            progress.update(task, advance=len(chunk))
+
+        console.print(f"[green][+] Downloaded:[/green] {local_filename}")
+        add_to_history(
+            title=title or local_filename,
+            url=url,
+            filename=local_filename,
+            dest=dest_folder,
+            size_bytes=downloaded_bytes,
+        )
         convert_to_pdf(file_path)
+
     except requests.exceptions.RequestException as e:
-        print(f"[!] Failed to download the file: {e}")
+        console.print(f"[red][!] Download failed: {e}[/red]")
+
+# ── Interactive mode ───────────────────────────────────────────────────────────
 
 def interactive_mode():
     """
-    Fully interactive mode: guides the user through search → select → download
-    with no flags or arguments needed.
+    Fully guided interactive flow: search → select → folder → download.
+    No flags or arguments needed.
     """
-    print("=" * 40)
-    print("  🎨  Comic Downloader  ")
-    print("=" * 40)
-    print("  Commands at any prompt:")
-    print("    q / quit  → exit")
-    print("    url <URL> → jump straight to a direct download")
-    print("=" * 40)
-    print()
+    console.print()
+    console.rule("[bold red]🎨  Comic Downloader[/bold red]")
+    console.print()
+    console.print("  [dim]Commands available at any prompt:[/dim]")
+    console.print("    [cyan]q[/cyan] / [cyan]quit[/cyan]       → exit")
+    console.print("    [cyan]history[/cyan]        → view past downloads")
+    console.print("    [cyan]clear-history[/cyan]  → wipe download history")
+    console.print("    [cyan]url <URL>[/cyan]      → download directly from a URL")
+    console.print()
+    console.rule(style="dim")
+    console.print()
 
     while True:
-        # --- Step 1: get query or URL ---
         try:
-            raw = input("Search for a comic (or 'url <URL>' to download directly): ").strip()
+            raw = input("Search for a comic: ").strip()
         except (KeyboardInterrupt, EOFError):
-            print("\n[-] Exiting.")
+            console.print("\n[yellow][-] Exiting.[/yellow]")
             sys.exit(0)
 
         if not raw:
             continue
 
-        if raw.lower() in ('q', 'quit', 'exit'):
-            print("[-] Exiting.")
+        cmd = raw.lower()
+
+        if cmd in ('q', 'quit', 'exit'):
+            console.print("[yellow][-] Exiting.[/yellow]")
             sys.exit(0)
 
-        # Direct URL shortcut
-        if raw.lower().startswith("url "):
+        if cmd == 'history':
+            show_history()
+            continue
+
+        if cmd == 'clear-history':
+            clear_history()
+            continue
+
+        # Direct URL shortcut: "url https://..."
+        if cmd.startswith("url "):
             direct_url = raw[4:].strip()
             if not direct_url:
-                print("[!] Please provide a URL after 'url'.")
+                console.print("[red][!] Provide a URL after 'url'.[/red]")
                 continue
             try:
-                dest = input(f"Download folder [./downloads]: ").strip() or "./downloads"
+                dest = input("Download folder [./downloads]: ").strip() or "./downloads"
             except (KeyboardInterrupt, EOFError):
-                print("\n[-] Exiting.")
+                console.print("\n[yellow][-] Exiting.[/yellow]")
                 sys.exit(0)
             download_file(direct_url, dest)
-            break
+            continue
 
-        # --- Step 2: search ---
-        query = raw
-        selected_items = interactive_search(query)
+        # Search flow
+        selected_items = interactive_search(raw)
 
         if not selected_items:
-            print("[-] No valid selections made.")
-            again = input("\nSearch again? [Y/n]: ").strip().lower()
-            if again in ('n', 'no', 'q', 'quit'):
-                print("[-] Exiting.")
+            console.print("[yellow][-] No valid selections.[/yellow]")
+            try:
+                if input("\nSearch again? [Y/n]: ").strip().lower() in ('n', 'no', 'q', 'quit'):
+                    sys.exit(0)
+            except (KeyboardInterrupt, EOFError):
                 sys.exit(0)
             continue
 
-        # --- Step 3: destination folder ---
         try:
-            dest = input(f"\nDownload folder [./downloads]: ").strip() or "./downloads"
+            dest = input("\nDownload folder [./downloads]: ").strip() or "./downloads"
         except (KeyboardInterrupt, EOFError):
-            print("\n[-] Exiting.")
+            console.print("\n[yellow][-] Exiting.[/yellow]")
             sys.exit(0)
 
-        # --- Step 4: download ---
-        print(f"\n[*] Starting download of {len(selected_items)} item(s) to '{dest}'...")
+        console.print(f"\n[*] Downloading [bold]{len(selected_items)}[/bold] item(s) to [green]{dest}[/green]...")
         for title, target_url, _ in selected_items:
             download_file(target_url, dest, title=title)
 
-        print("\n[+] All done!")
+        console.print("\n[bold green][+] All done![/bold green]")
+
         try:
             again = input("\nSearch for another comic? [y/N]: ").strip().lower()
         except (KeyboardInterrupt, EOFError):
-            print()
+            console.print()
             sys.exit(0)
         if again not in ('y', 'yes'):
             sys.exit(0)
 
+# ── Entry point ────────────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(
@@ -512,26 +571,36 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  python cli.py                    # interactive mode (no args needed!)\n"
-            "  python cli.py -s 'batman'        # search directly\n"
-            "  python cli.py <url>              # download from a direct URL\n"
-            "  python cli.py -s 'batman' -d ~/Comics  # custom download folder\n"
+            "  python cli.py                        # interactive mode (recommended)\n"
+            "  python cli.py -s 'batman'            # search directly\n"
+            "  python cli.py <url>                  # download from a direct URL\n"
+            "  python cli.py -s 'batman' -d ~/Comics  # custom folder\n"
+            "  python cli.py --history              # view past downloads\n"
+            "  python cli.py --clear-history        # wipe download history\n"
         )
     )
 
-    parser.add_argument("url", nargs="?", help="Direct URL of the comic page to download.")
-    parser.add_argument("-s", "--search", metavar="QUERY", help="Search query to find comics.")
-    parser.add_argument("-d", "--dest", default="./downloads", metavar="FOLDER",
+    parser.add_argument("url",             nargs="?", help="Direct URL of the comic page to download.")
+    parser.add_argument("-s", "--search",  metavar="QUERY",  help="Search for comics by title.")
+    parser.add_argument("-d", "--dest",    metavar="FOLDER", default="./downloads",
                         help="Destination folder (default: ./downloads).")
+    parser.add_argument("--history",       action="store_true", help="Show past download history.")
+    parser.add_argument("--clear-history", action="store_true", help="Clear all download history.")
 
     args = parser.parse_args()
 
-    if args.search:
+    if args.history:
+        show_history()
+
+    elif args.clear_history:
+        clear_history()
+
+    elif args.search:
         selected_items = interactive_search(args.search)
         if not selected_items:
-            print("[-] No valid selections made. Exiting.")
+            console.print("[yellow][-] No valid selections. Exiting.[/yellow]")
             sys.exit(0)
-        print(f"\n[*] Starting bulk download of {len(selected_items)} item(s)...")
+        console.print(f"\n[*] Downloading [bold]{len(selected_items)}[/bold] item(s)...")
         for title, target_url, _ in selected_items:
             download_file(target_url, args.dest, title=title)
 
@@ -539,8 +608,8 @@ def main():
         download_file(args.url, args.dest)
 
     else:
-        # No arguments → drop into interactive mode
         interactive_mode()
+
 
 if __name__ == "__main__":
     main()
