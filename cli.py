@@ -831,6 +831,8 @@ def interactive_search(query: str) -> list:
     finally:
         server.shutdown()
 
+    return selected_items
+
 # ── Filename / PDF helpers ─────────────────────────────────────────────────────
 
 def sanitize_filename(name: str) -> str:
