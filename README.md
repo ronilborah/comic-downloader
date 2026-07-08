@@ -11,7 +11,8 @@ A CLI tool to search and download comics from [getcomics.org](https://getcomics.
 - 📥 **Progress bar** — shows filename, download speed, size, and ETA live
 - 📚 **Download history** — tracks every download; view or clear it any time
 - ⏭️ **Skip duplicates** — automatically skips files you've already downloaded
-- 📄 **Auto PDF conversion** — converts CBZ/CBR/ZIP archives to PDF after download
+- 📄 **Auto PDF conversion** — converts CBZ/CBR/ZIP archives to PDF after download (optional)
+- 🗄️ **Flexible output formats** — choose to keep archives in their native formats (`.cbz`, `.cbr`, `.zip`) or convert to `.pdf`
 - 🎨 **Rich terminal output** — colored, structured output throughout
 
 ---
@@ -116,7 +117,7 @@ After results are shown, pick what to download:
 ## Options
 
 ```
-usage: python cli.py [-h] [-s QUERY] [-d FOLDER] [--history] [--clear-history] [url]
+usage: python cli.py [-h] [-s QUERY] [-d FOLDER] [-f {pdf,cbz,cbr,zip,native}] [--history] [--clear-history] [url]
 
 positional arguments:
   url                 Direct URL of the comic page to download
@@ -124,6 +125,7 @@ positional arguments:
 options:
   -s, --search QUERY      Search for comics by title
   -d, --dest   FOLDER     Download folder (default: ./downloads)
+  -f, --format FORMAT     Output file format: pdf, cbz, cbr, zip, native (default: pdf)
   --history               Show past download history
   --clear-history         Clear all download history
 ```

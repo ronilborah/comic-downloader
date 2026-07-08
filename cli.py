@@ -99,6 +99,43 @@ def clear_history():
     save_history([])
     console.print("[green][+] History cleared.[/green]")
 
+# ── Issue type classifier ──────────────────────────────────────────────────────
+
+_SINGLE_ISSUE_RE = re.compile(
+    r'#\s*\d+'          # contains #N  (the canonical single-issue marker)
+    r'|\bIssue\s+\d+'   # or "Issue 5"
+    r'|\bPart\s+\d+\b', # or "Part 2"
+    re.IGNORECASE,
+)
+
+_COLLECTION_RE = re.compile(
+    r'\bVol\.?\s*\d+'          # Vol. 1 / Vol 1
+    r'|\bVolume\s+\d+'          # Volume 1
+    r'|\bTPB\b'                 # Trade Paperback
+    r'|\bHardcover\b'
+    r'|\bHC\b'
+    r'|\bOmnibus\b'
+    r'|\bCompendium\b'
+    r'|\bComplete\b'
+    r'|\bDeluxe\b'
+    r'|\bAnnual\b'              # Annuals are one-shots, treated as collections
+    r'|\bSpecial\b'
+    r'|\bSaga\b'                # "Batman Saga" collections
+    r'|\bCollection\b'
+    r'|\bv\d+\b'               # short vol abbreviation: v1, v02
+    r'|\b\d+-\d+\b',           # issue-range e.g. "Batman 1-12"
+    re.IGNORECASE,
+)
+
+
+def classify_title(title: str) -> str:
+    """Return 'single' if the title looks like a single issue, 'collection' otherwise."""
+    if _COLLECTION_RE.search(title):
+        return 'collection'
+    if _SINGLE_ISSUE_RE.search(title):
+        return 'single'
+    return 'collection'  # default unknown → treat as collection
+
 # ── Search / parsing ───────────────────────────────────────────────────────────
 
 def parse_articles(soup) -> list:
@@ -219,15 +256,22 @@ class SelectionServerHandler(http.server.BaseHTTPRequestHandler):
 def generate_gallery_html(results: list, query: str) -> str:
     """Generate the premium HTML cover selector page."""
     cards_html = ""
+    counts = {'all': len(results), 'single': 0, 'collection': 0}
     for idx, (title, url, img_url) in enumerate(results, start=1):
         cover = img_url or ""
         svg_fallback = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300" viewBox="0 0 200 300"><rect width="100%" height="100%" fill="%231e293b"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" font-family="sans-serif" font-size="14" fill="%2364748b">No Cover</text></svg>'
         img_tag = f'<img src="{cover}" alt="{title}" onerror="this.src=\'{svg_fallback}\'">'
-        
+        card_type = classify_title(title)
+        counts[card_type] += 1
+        type_badge = (
+            '<span class="type-badge type-single">Issue</span>' if card_type == 'single'
+            else '<span class="type-badge type-collection">Collection</span>'
+        )
         cards_html += f"""
-        <div class="card" data-index="{idx}" onclick="toggleCard(this, {idx})">
+        <div class="card" data-index="{idx}" data-type="{card_type}" onclick="toggleCard(this, {idx})">
             <div class="number-badge">#{idx}</div>
             <div class="select-badge">✓</div>
+            {type_badge}
             <div class="card-img-container">
                 {img_tag}
             </div>
@@ -236,6 +280,8 @@ def generate_gallery_html(results: list, query: str) -> str:
             </div>
         </div>"""
 
+    n_single = counts['single']
+    n_collection = counts['collection']
     escaped_query = query.replace('"', '&quot;').replace("'", "&#39;")
 
     html = f"""<!DOCTYPE html>
@@ -310,11 +356,82 @@ def generate_gallery_html(results: list, query: str) -> str:
       align-items: center;
     }}
 
+    .filter-tabs {{
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }}
+
+    .filter-tab {{
+      background: var(--bg-tertiary);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-color);
+      border-radius: 20px;
+      padding: 5px 14px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.18s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }}
+
+    .filter-tab .tab-count {{
+      background: rgba(255,255,255,0.1);
+      border-radius: 10px;
+      padding: 1px 7px;
+      font-size: 0.7rem;
+    }}
+
+    .filter-tab:hover {{
+      background: #475569;
+      color: var(--text-primary);
+    }}
+
+    .filter-tab.active {{
+      background: linear-gradient(135deg, var(--accent-color), #2563eb);
+      color: #fff;
+      border-color: transparent;
+    }}
+
+    .filter-tab.active .tab-count {{
+      background: rgba(255,255,255,0.22);
+    }}
+
     .select-count {{
       font-size: 0.875rem;
       color: var(--text-secondary);
       font-weight: 600;
       margin-right: 8px;
+    }}
+
+    .type-badge {{
+      position: absolute;
+      bottom: 8px;
+      left: 8px;
+      font-size: 0.65rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      pointer-events: none;
+    }}
+
+    .type-single {{
+      background: rgba(59, 130, 246, 0.85);
+      color: #fff;
+    }}
+
+    .type-collection {{
+      background: rgba(168, 85, 247, 0.85);
+      color: #fff;
+    }}
+
+    .card.hidden {{
+      display: none;
     }}
 
     .btn {{
@@ -552,6 +669,11 @@ def generate_gallery_html(results: list, query: str) -> str:
       <h1>🎨 Comic Covers Selection</h1>
       <div class="subtitle">Search: "{escaped_query}"</div>
     </div>
+    <div class="filter-tabs">
+      <button class="filter-tab active" id="tab-all" onclick="setFilter('all')">All <span class="tab-count">{len(results)}</span></button>
+      <button class="filter-tab" id="tab-single" onclick="setFilter('single')">📖 Single Issues <span class="tab-count">{n_single}</span></button>
+      <button class="filter-tab" id="tab-collection" onclick="setFilter('collection')">📚 Collections <span class="tab-count">{n_collection}</span></button>
+    </div>
     <div class="controls">
       <span class="select-count" id="select-count">0 of {len(results)} selected</span>
       <button class="btn" onclick="selectAll()">Select All</button>
@@ -583,6 +705,11 @@ def generate_gallery_html(results: list, query: str) -> str:
   <script>
     const selectedIndices = new Set();
     const totalResults = {len(results)};
+    let activeFilter = 'all';
+
+    function visibleCards() {{
+      return Array.from(document.querySelectorAll('.card:not(.hidden)'));
+    }}
 
     function updateHeader() {{
       const count = selectedIndices.size;
@@ -590,7 +717,24 @@ def generate_gallery_html(results: list, query: str) -> str:
       document.getElementById('download-btn').disabled = count === 0;
     }}
 
+    function setFilter(type) {{
+      activeFilter = type;
+      // Update tab styles
+      ['all','single','collection'].forEach(t => {{
+        document.getElementById(`tab-${{t}}`).classList.toggle('active', t === type);
+      }});
+      // Show / hide cards
+      document.querySelectorAll('.card').forEach(card => {{
+        if (type === 'all' || card.dataset.type === type) {{
+          card.classList.remove('hidden');
+        }} else {{
+          card.classList.add('hidden');
+        }}
+      }});
+    }}
+
     function toggleCard(cardElement, index) {{
+      if (cardElement.classList.contains('hidden')) return;
       if (selectedIndices.has(index)) {{
         selectedIndices.delete(index);
         cardElement.classList.remove('selected');
@@ -602,8 +746,7 @@ def generate_gallery_html(results: list, query: str) -> str:
     }}
 
     function selectAll() {{
-      const cards = document.querySelectorAll('.card');
-      cards.forEach(card => {{
+      visibleCards().forEach(card => {{
         const idx = parseInt(card.dataset.index);
         selectedIndices.add(idx);
         card.classList.add('selected');
@@ -612,8 +755,7 @@ def generate_gallery_html(results: list, query: str) -> str:
     }}
 
     function clearSelection() {{
-      const cards = document.querySelectorAll('.card');
-      cards.forEach(card => {{
+      document.querySelectorAll('.card').forEach(card => {{
         const idx = parseInt(card.dataset.index);
         selectedIndices.delete(idx);
         card.classList.remove('selected');
@@ -713,10 +855,14 @@ def start_selection_server(results: list, query: str):
     thread.start()
     return port, server
 
-def interactive_search(query: str) -> list:
+def interactive_search(query: str, filter_type: str = "all") -> list:
     """
     Run the full search → display → selection flow for a given query.
     Allows selection via browser or terminal.
+
+    filter_type: 'all' | 'single' | 'collection'
+      When not 'all', the terminal list is pre-filtered; the browser gallery
+      still shows all results with filter tabs already active.
     """
     all_results = search_comics_all(query)
 
@@ -724,7 +870,19 @@ def interactive_search(query: str) -> list:
         console.print("[yellow][-] No results found.[/yellow]")
         return []
 
-    # Start selection server
+    # Classify all results for display
+    classified = [(title, url, img, classify_title(title)) for title, url, img in all_results]
+
+    # Pre-filter for terminal display (browser handles its own client-side filtering)
+    if filter_type in ('single', 'collection'):
+        display_results = [(t, u, i) for t, u, i, kind in classified if kind == filter_type]
+        if not display_results:
+            console.print(f"[yellow][-] No {'single issues' if filter_type == 'single' else 'collections'} found. Showing all results.[/yellow]")
+            display_results = all_results
+    else:
+        display_results = all_results
+
+    # Start selection server (always using all_results so indices are stable)
     port, server = start_selection_server(all_results, query)
     browser_url = f"http://127.0.0.1:{port}/"
     
@@ -733,13 +891,19 @@ def interactive_search(query: str) -> list:
     
     console.print(f"[dim][*] Web selection gallery opened at {browser_url}[/dim]")
     
+    # Terminal list — show only filtered results but with global indices preserved
     console.print()
     console.rule("[bold]Search Results[/bold]")
-    for idx, (title, url, _) in enumerate(all_results, start=1):
-        console.print(f"  [dim]{idx:>3}.[/dim] {title}")
+    for title, url, img, kind in classified:
+        idx = all_results.index((title, url, img)) + 1
+        if filter_type == "all" or kind == filter_type:
+            type_label = "[blue]issue[/blue]" if kind == "single" else "[magenta]collection[/magenta]"
+            console.print(f"  [dim]{idx:>3}.[/dim] {title} {type_label}")
     console.rule(style="dim")
     
-    console.print(f"[bold]{len(all_results)}[/bold] comics found.")
+    shown = len(display_results) if filter_type != "all" else len(all_results)
+    filter_note = f" ([cyan]{filter_type}[/cyan] filter active)" if filter_type != "all" else ""
+    console.print(f"[bold]{shown}[/bold] comics shown{filter_note}. Total: {len(all_results)}.")
     console.print("Select by clicking covers in the browser, OR enter numbers in the terminal.")
     console.print("Selection syntax: [cyan]1[/cyan], [cyan]1,3[/cyan], [cyan]1-4[/cyan], or [cyan]all[/cyan]. Type [red]q[/red] to cancel.")
     console.print("[dim]Waiting for selection (press Enter here to type terminal selection)...[/dim]")
@@ -921,12 +1085,14 @@ def convert_to_pdf(archive_path: str):
 
 # ── Download ───────────────────────────────────────────────────────────────────
 
+
 def download_file(
     url: str,
     dest_folder: str,
     title: str = None,
     progress: Progress = None,
     task_id=None,
+    fmt: str = "pdf",
 ):
     """
     Scrape the comic page for a 'Download Now' link, then stream the file to disk.
@@ -979,22 +1145,97 @@ def download_file(
         with SESSION.get(full_url, stream=True, timeout=30) as r:
             r.raise_for_status()
 
-            # Resolve filename from Content-Disposition header
-            local_filename = None
+            # Read first chunk to detect file type
+            chunks_iterator = r.iter_content(chunk_size=CHUNK_SIZE)
+            try:
+                first_chunk = next(chunks_iterator)
+            except StopIteration:
+                first_chunk = b""
+
+            # Resolve native extension from magic bytes
+            detected_ext = None
+            if first_chunk.startswith(b"PK\x03\x04"):
+                detected_ext = ".cbz"
+            elif first_chunk.startswith(b"Rar!\x1a\x07") or first_chunk.startswith(b"Rar!\x1a\x07\x01\x00"):
+                detected_ext = ".cbr"
+            elif first_chunk.startswith(b"%PDF"):
+                detected_ext = ".pdf"
+
+            # Resolve extension from Content-Disposition header
+            cd_ext = None
             cd = r.headers.get('content-disposition', '')
             if cd:
                 m = re.findall(r'filename="?([^"]+)"?', cd)
                 if m:
-                    local_filename = m[0]
+                    cd_ext = Path(m[0]).suffix.lower()
 
-            if not local_filename:
-                local_filename = (
-                    sanitize_filename(title) + ".cbz" if title
-                    else full_url.split('/')[-1] or 'downloaded_file.cbz'
-                )
-                if '?' in local_filename:
-                    local_filename = 'downloaded_file.cbz'
+            # Resolve extension from URL path
+            url_ext = None
+            parsed_url = full_url.split('?')[0]
+            url_ext = Path(parsed_url).suffix.lower()
 
+            native_ext = detected_ext or cd_ext or url_ext or ".cbz"
+            if native_ext not in ('.zip', '.cbz', '.cbr', '.rar', '.pdf'):
+                # Try content-type header fallback
+                content_type = r.headers.get('content-type', '').lower()
+                if 'zip' in content_type:
+                    native_ext = '.cbz'
+                elif 'rar' in content_type:
+                    native_ext = '.cbr'
+                elif 'pdf' in content_type:
+                    native_ext = '.pdf'
+                else:
+                    native_ext = '.cbz'  # ultimate fallback
+
+            # Map format preferences to target write extension and whether to convert to pdf
+            should_convert = False
+            if fmt == 'pdf':
+                if native_ext == '.pdf':
+                    write_ext = '.pdf'
+                else:
+                    write_ext = native_ext
+                    should_convert = True
+            elif fmt == 'cbz':
+                if native_ext in ('.zip', '.cbz'):
+                    write_ext = '.cbz'
+                elif native_ext in ('.rar', '.cbr'):
+                    write_ext = '.cbr'
+                else:
+                    write_ext = native_ext
+            elif fmt == 'cbr':
+                if native_ext in ('.rar', '.cbr'):
+                    write_ext = '.cbr'
+                elif native_ext in ('.zip', '.cbz'):
+                    write_ext = '.cbz'
+                else:
+                    write_ext = native_ext
+            elif fmt == 'zip':
+                if native_ext in ('.zip', '.cbz'):
+                    write_ext = '.zip'
+                elif native_ext in ('.rar', '.cbr'):
+                    write_ext = '.rar'
+                else:
+                    write_ext = native_ext
+            else:  # fmt == 'native'
+                write_ext = native_ext
+
+            # Determine base filename (without extension)
+            base_filename = None
+            if cd:
+                m = re.findall(r'filename="?([^"]+)"?', cd)
+                if m:
+                    base_filename = Path(m[0]).stem
+            
+            if not base_filename:
+                if title:
+                    base_filename = sanitize_filename(title)
+                else:
+                    url_segment = full_url.split('/')[-1]
+                    if url_segment and '?' in url_segment:
+                        url_segment = url_segment.split('?')[0]
+                    base_filename = Path(url_segment).stem or 'downloaded_file'
+
+            local_filename = f"{base_filename}{write_ext}"
             file_path = os.path.join(dest_folder, local_filename)
 
             # Skip already-downloaded files
@@ -1003,6 +1244,15 @@ def download_file(
                 if progress and task_id is not None:
                     progress.remove_task(task_id)
                 return
+
+            # Skip PDF conversion if the final PDF file already exists
+            if should_convert:
+                pdf_file_path = Path(file_path).with_suffix('.pdf')
+                if pdf_file_path.exists():
+                    out.print(f"[yellow][~] Already exists (PDF) — skipping:[/yellow] {pdf_file_path.name}")
+                    if progress and task_id is not None:
+                        progress.remove_task(task_id)
+                    return
 
             total_size       = int(r.headers.get('content-length', 0)) or None
             downloaded_bytes = 0
@@ -1016,7 +1266,12 @@ def download_file(
                 """Write chunks to disk and advance the progress bar."""
                 nonlocal downloaded_bytes
                 with open(file_path, 'wb') as f:
-                    for chunk in r.iter_content(chunk_size=CHUNK_SIZE):
+                    if first_chunk:
+                        f.write(first_chunk)
+                        downloaded_bytes += len(first_chunk)
+                        if prog and tid is not None:
+                            prog.update(tid, advance=len(first_chunk))
+                    for chunk in chunks_iterator:
                         if chunk:
                             f.write(chunk)
                             downloaded_bytes += len(chunk)
@@ -1040,20 +1295,24 @@ def download_file(
                     _stream(own_progress, own_task)
 
         out.print(f"[green][+] Downloaded:[/green] {local_filename}")
+        
+        # Save correct final filename to history
+        final_filename = Path(local_filename).with_suffix('.pdf').name if should_convert else local_filename
         add_to_history(
-            title=title or local_filename,
+            title=title or base_filename,
             url=url,
-            filename=local_filename,
+            filename=final_filename,
             dest=dest_folder,
             size_bytes=downloaded_bytes,
         )
-        convert_to_pdf(file_path)
+        
+        if should_convert:
+            convert_to_pdf(file_path)
 
     except requests.exceptions.RequestException as e:
         out.print(f"[red][!] Download failed for '{comic_name}': {e}[/red]")
 
-
-def download_many(items: list, dest_folder: str, max_workers: int = 3):
+def download_many(items: list, dest_folder: str, max_workers: int = 3, fmt: str = "pdf"):
     """
     Download *items* concurrently (up to *max_workers* at a time), showing all
     progress bars simultaneously in a single Rich panel.
@@ -1063,7 +1322,7 @@ def download_many(items: list, dest_folder: str, max_workers: int = 3):
     if len(items) == 1:
         title, url, _ = items[0]
         console.print(f"\n[*] Fetching: [bold cyan]{title}[/bold cyan]")
-        download_file(url, dest_folder, title=title)
+        download_file(url, dest_folder, title=title, fmt=fmt)
         return
 
     console.print(
@@ -1094,7 +1353,7 @@ def download_many(items: list, dest_folder: str, max_workers: int = 3):
             for title, url, _ in items:
                 tid = task_map[(title, url)]
                 progress.start_task(tid)
-                futures[executor.submit(download_file, url, dest_folder, title, progress, tid)] = title
+                futures[executor.submit(download_file, url, dest_folder, title, progress, tid, fmt)] = title
 
             for future in concurrent.futures.as_completed(futures):
                 try:
@@ -1104,9 +1363,7 @@ def download_many(items: list, dest_folder: str, max_workers: int = 3):
                         f"[red][!] Unexpected error for '{futures[future]}': {e}[/red]"
                     )
 
-# ── Interactive mode ───────────────────────────────────────────────────────────
-
-def interactive_mode():
+def interactive_mode(default_format: str = "pdf", default_filter: str = "all"):
     """
     Fully guided interactive flow: search → select → folder → download.
     No flags or arguments needed.
@@ -1155,14 +1412,28 @@ def interactive_mode():
                 continue
             try:
                 dest = input("Download folder [./downloads]: ").strip() or "./downloads"
+                fmt = input(f"Output format (pdf, cbz, cbr, zip, native) [{default_format}]: ").strip().lower() or default_format
+                if fmt not in ("pdf", "cbz", "cbr", "zip", "native"):
+                    console.print(f"[yellow][!] Invalid format. Defaulting to {default_format}.[/yellow]")
+                    fmt = default_format
             except (KeyboardInterrupt, EOFError):
                 console.print("\n[yellow][-] Exiting.[/yellow]")
                 sys.exit(0)
-            download_file(direct_url, dest)
+            download_file(direct_url, dest, fmt=fmt)
             continue
 
         # Search flow
-        selected_items = interactive_search(raw)
+        # Ask for filter before searching so the terminal list is already filtered
+        try:
+            filter_choices = "all / single / collection"
+            raw_filter = input(f"Filter results [{default_filter}] ({filter_choices}): ").strip().lower() or default_filter
+            if raw_filter not in ("all", "single", "collection"):
+                console.print(f"[yellow][!] Unknown filter '{raw_filter}', defaulting to '{default_filter}'.[/yellow]")
+                raw_filter = default_filter
+        except (KeyboardInterrupt, EOFError):
+            console.print("\n[yellow][-] Exiting.[/yellow]")
+            sys.exit(0)
+        selected_items = interactive_search(raw, filter_type=raw_filter)
 
         if not selected_items:
             console.print("[yellow][-] No valid selections.[/yellow]")
@@ -1175,11 +1446,15 @@ def interactive_mode():
 
         try:
             dest = input("\nDownload folder [./downloads]: ").strip() or "./downloads"
+            fmt = input(f"Output format (pdf, cbz, cbr, zip, native) [{default_format}]: ").strip().lower() or default_format
+            if fmt not in ("pdf", "cbz", "cbr", "zip", "native"):
+                console.print(f"[yellow][!] Invalid format. Defaulting to {default_format}.[/yellow]")
+                fmt = default_format
         except (KeyboardInterrupt, EOFError):
             console.print("\n[yellow][-] Exiting.[/yellow]")
             sys.exit(0)
 
-        download_many(selected_items, dest)
+        download_many(selected_items, dest, fmt=fmt)
 
         console.print("\n[bold green][+] All done![/bold green]")
 
@@ -1212,6 +1487,10 @@ def main():
     parser.add_argument("-s", "--search",  metavar="QUERY",  help="Search for comics by title.")
     parser.add_argument("-d", "--dest",    metavar="FOLDER", default="./downloads",
                         help="Destination folder (default: ./downloads).")
+    parser.add_argument("-f", "--format",  choices=["pdf", "cbz", "cbr", "zip", "native"], default="pdf",
+                        help="Output file format (default: pdf). 'native' keeps the original format.")
+    parser.add_argument("--filter",        choices=["all", "single", "collection"], default="all",
+                        help="Pre-filter results by type: 'single' shows only #N issues, 'collection' shows TPBs/volumes (default: all).")
     parser.add_argument("--history",       action="store_true", help="Show past download history.")
     parser.add_argument("--clear-history", action="store_true", help="Clear all download history.")
 
@@ -1224,17 +1503,17 @@ def main():
         clear_history()
 
     elif args.search:
-        selected_items = interactive_search(args.search)
+        selected_items = interactive_search(args.search, filter_type=args.filter)
         if not selected_items:
             console.print("[yellow][-] No valid selections. Exiting.[/yellow]")
             sys.exit(0)
-        download_many(selected_items, args.dest)
+        download_many(selected_items, args.dest, fmt=args.format)
 
     elif args.url:
-        download_file(args.url, args.dest)
+        download_file(args.url, args.dest, fmt=args.format)
 
     else:
-        interactive_mode()
+        interactive_mode(default_format=args.format, default_filter=args.filter)
 
 
 if __name__ == "__main__":
