@@ -14,9 +14,17 @@ from datetime import datetime
 import threading
 import http.server
 import select
+from html import escape
+from urllib.parse import urlsplit
+
+from covers import CoverStore, image_candidates
+from comic_metadata import title_metadata, organize_results
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 from rich.progress import (
     Progress, BarColumn, DownloadColumn,
     TransferSpeedColumn, TimeRemainingColumn, TextColumn
@@ -31,6 +39,19 @@ HISTORY_FILE = Path.home() / ".comic_downloader_history.json"
 # Persistent session: reuses TCP connections across all requests
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
+_search_threads = threading.local()
+
+
+def search_session():
+    """Use independent retrying sessions for concurrent search-page requests."""
+    if not hasattr(_search_threads, 'session'):
+        session = requests.Session()
+        session.headers.update(HEADERS)
+        retry = Retry(total=2, backoff_factor=0.5, status_forcelist=(429, 500, 502, 503, 504),
+                      allowed_methods=('GET',), respect_retry_after_header=False)
+        session.mount('https://', HTTPAdapter(max_retries=retry))
+        _search_threads.session = session
+    return _search_threads.session
 
 # ── History ────────────────────────────────────────────────────────────────────
 
@@ -72,7 +93,7 @@ def show_history(limit: int = 30):
 
     recent = list(reversed(history))[:limit]
 
-    table = Table(title="📚  Past Downloads", show_lines=True, border_style="dim")
+    table = Table(title="Past Downloads", show_lines=True, border_style="dim")
     table.add_column("#",        style="dim",     width=4,  justify="right")
     table.add_column("Title",    style="cyan",    no_wrap=False)
     table.add_column("File",     style="green",   no_wrap=True)
@@ -130,6 +151,9 @@ _COLLECTION_RE = re.compile(
 
 def classify_title(title: str) -> str:
     """Return 'single' if the title looks like a single issue, 'collection' otherwise."""
+    issues = title_metadata(title)
+    if issues['issue_start'] is not None:
+        return 'single' if issues['issue_start'] == issues['issue_end'] else 'collection'
     if _COLLECTION_RE.search(title):
         return 'collection'
     if _SINGLE_ISSUE_RE.search(title):
@@ -138,32 +162,27 @@ def classify_title(title: str) -> str:
 
 # ── Search / parsing ───────────────────────────────────────────────────────────
 
-def parse_articles(soup) -> list:
+def parse_articles(soup, base_url='https://getcomics.org/') -> list:
     """Extract comic titles, links, and cover images from a soup object."""
     results = []
     for article in soup.find_all('article'):
-        h1      = article.find('h1')
-        img_tag = article.find('img')
-
-        img_url = None
-        if img_tag:
-            img_url = img_tag.get('data-src') or img_tag.get('src')
+        h1 = article.find(['h1', 'h2', 'h3'], class_=re.compile(r'(post|entry)-title')) or article.find(['h1', 'h2', 'h3'])
+        cover_container = article.select_one('.post-image, .entry-thumbnail, .post-thumbnail') or article
+        candidates = image_candidates(cover_container, base_url)
+        img_url = candidates[0] if candidates else None
 
         if h1:
             a_tag = h1.find('a')
             if a_tag and a_tag.has_attr('href'):
-                results.append((a_tag.text.strip(), a_tag['href'], img_url))
+                results.append((a_tag.text.strip(), urljoin(base_url, a_tag['href']), img_url))
     return results
 
 def fetch_single_page_results(query: str, page: int) -> list:
     """Fetch and parse one search-result page."""
     url = f"https://getcomics.org/page/{page}/?s={requests.utils.quote(query)}"
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=15)
+    with search_session().get(url, timeout=(5, 15)) as r:
         r.raise_for_status()
-        return parse_articles(BeautifulSoup(r.text, 'html.parser'))
-    except Exception:
-        return []
+        return parse_articles(BeautifulSoup(r.text, 'html.parser'), r.url)
 
 def search_comics_all(query: str) -> list:
     """
@@ -174,14 +193,17 @@ def search_comics_all(query: str) -> list:
     first_url = f"https://getcomics.org/?s={requests.utils.quote(query)}"
 
     try:
-        response = requests.get(first_url, headers=HEADERS, timeout=15)
+        response = search_session().get(first_url, timeout=(5, 15))
         response.raise_for_status()
     except requests.exceptions.RequestException as e:
         console.print(f"[red][!] Failed to fetch search results: {e}[/red]")
         sys.exit(1)
 
     soup    = BeautifulSoup(response.text, 'html.parser')
-    results = parse_articles(soup)
+    results = parse_articles(soup, response.url)
+    response.close()
+    page_results = {1: results}
+    failed_pages = []
 
     # Detect total page count
     max_page = 1
@@ -189,6 +211,9 @@ def search_comics_all(query: str) -> list:
         text = a.text.replace(',', '').strip()
         if text.isdigit():
             max_page = max(max_page, int(text))
+        page_link = re.search(r'/page/(\d+)(?:/|\?|$)|[?&]paged=(\d+)', a.get('href', ''))
+        if page_link:
+            max_page = max(max_page, int(page_link.group(1) or page_link.group(2)))
 
     if max_page > 1:
         console.print(f"[*] Found [bold]{max_page}[/bold] pages — fetching remaining pages...")
@@ -201,13 +226,16 @@ def search_comics_all(query: str) -> list:
             for future in concurrent.futures.as_completed(futures):
                 completed += 1
                 try:
-                    results.extend(future.result())
-                    print(f"\r[*] Fetched {completed}/{max_page - 1} additional pages...", end="", flush=True)
-                except Exception:
-                    pass
+                    page_results[futures[future]] = future.result()
+                except requests.RequestException:
+                    failed_pages.append(futures[future])
+                print(f"\r[*] Checked {completed}/{max_page - 1} additional pages...", end="", flush=True)
         print()
 
-    return results
+    if failed_pages:
+        console.print(f"[yellow][!] Incomplete results: could not fetch pages {', '.join(map(str, sorted(failed_pages)))} after retries. Search again to retry.[/yellow]")
+    results = [item for page in sorted(page_results) for item in page_results[page]]
+    return organize_results(results)
 
 # ── Global State for browser selection ─────────────────────────────────────────
 _current_search_results = []
@@ -221,12 +249,30 @@ class SelectionServerHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == '/':
+        path = urlsplit(self.path).path
+        if path == '/':
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.end_headers()
-            html = generate_gallery_html(_current_search_results, _current_search_query)
+            html = generate_gallery_html(self.server.results, self.server.query, self.server.filter_type)
             self.wfile.write(html.encode('utf-8'))
+        elif re.fullmatch(r'/covers/\d+', path):
+            index = int(path.rsplit('/', 1)[1]) - 1
+            if not 0 <= index < len(self.server.results):
+                self.send_error(404, 'Unknown comic')
+                return
+            _, page_url, thumbnail_url = self.server.results[index]
+            data = self.server.cover_store.get(page_url, thumbnail_url)
+            self.send_response(200 if data else 503)
+            self.send_header('Content-Type', 'image/jpeg' if data else 'text/plain')
+            self.send_header('Cache-Control', 'private, max-age=86400' if data else 'no-store')
+            body = data if data else b'Cover unavailable. Please retry.'
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Closing the tab should not interrupt cover caching.
         else:
             self.send_error(404, "Not Found")
 
@@ -253,15 +299,19 @@ class SelectionServerHandler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_error(404, "Not Found")
 
-def generate_gallery_html(results: list, query: str) -> str:
+def generate_gallery_html(results: list, query: str, filter_type: str = 'all') -> str:
     """Generate the premium HTML cover selector page."""
     cards_html = ""
     counts = {'all': len(results), 'single': 0, 'collection': 0}
+    metadata = {}
     for idx, (title, url, img_url) in enumerate(results, start=1):
-        cover = img_url or ""
-        svg_fallback = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300" viewBox="0 0 200 300"><rect width="100%" height="100%" fill="%231e293b"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" font-family="sans-serif" font-size="14" fill="%2364748b">No Cover</text></svg>'
-        img_tag = f'<img src="{cover}" alt="{title}" onerror="this.src=\'{svg_fallback}\'">'
+        loading = 'eager' if idx <= 12 else 'lazy'
+        img_tag = (f'<img src="/covers/{idx}" alt="{escape(title, quote=True)}" '
+                   f'loading="{loading}" decoding="async" '
+                   'onload="coverLoaded(this)" onerror="coverFailed(this)">')
         card_type = classify_title(title)
+        meta = title_metadata(title)
+        metadata[str(idx)] = meta
         counts[card_type] += 1
         type_badge = (
             '<span class="type-badge type-single">Issue</span>' if card_type == 'single'
@@ -270,19 +320,27 @@ def generate_gallery_html(results: list, query: str) -> str:
         cards_html += f"""
         <div class="card" data-index="{idx}" data-type="{card_type}" onclick="toggleCard(this, {idx})">
             <div class="number-badge">#{idx}</div>
-            <div class="select-badge">✓</div>
+            <div class="select-badge">+</div>
             {type_badge}
             <div class="card-img-container">
                 {img_tag}
+                <div class="cover-status" role="status">
+                    <span>Loading cover…</span>
+                    <button class="btn" type="button" hidden onclick="retryCover(event, this)">Retry cover</button>
+                </div>
             </div>
             <div class="card-info">
-                <p class="card-title">{title}</p>
+                <p class="card-title">{escape(title)}</p>
+                <p class="card-meta">{escape(meta['years'])}</p>
             </div>
         </div>"""
 
     n_single = counts['single']
     n_collection = counts['collection']
-    escaped_query = query.replace('"', '&quot;').replace("'", "&#39;")
+    escaped_query = escape(query, quote=True)
+    metadata_json = json.dumps(metadata).replace('<', '\\u003c')
+    initial_filter = json.dumps(filter_type if filter_type in counts else 'all')
+    organizer_script = (Path(__file__).resolve().parent / 'gallery.js').read_text(encoding='utf-8')
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -519,6 +577,36 @@ def generate_gallery_html(results: list, query: str) -> str:
       display: block;
     }}
 
+    .cover-status {{
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      background: var(--bg-primary);
+      color: var(--text-secondary);
+      font-size: 0.85rem;
+    }}
+
+    .cover-status[hidden], .cover-status button[hidden] {{ display: none; }}
+
+    header {{ flex-wrap: wrap; gap: 14px; }}
+    .controls {{ flex-wrap: wrap; }}
+    .search-tools {{ padding: 20px 24px 0; }}
+    .search-fields {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }}
+    .search-fields label {{ display: flex; flex-direction: column; gap: 6px; font-size: 0.8rem; color: var(--text-secondary); }}
+    .search-fields input, .search-fields select {{ width: 100%; padding: 9px; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-secondary); color: var(--text-primary); }}
+    .search-note, .card-meta {{ font-size: 0.78rem; color: var(--text-secondary); margin-top: 10px; }}
+    .search-summary {{ display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin-top: 14px; }}
+    .series-section {{ margin-bottom: 32px; }}
+    .series-heading {{ display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; padding-bottom: 12px; }}
+    .series-heading h2 {{ font-size: 1.1rem; }}
+    .series-heading p {{ color: var(--text-secondary); font-size: 0.8rem; margin-top: 5px; }}
+    #empty-results {{ padding: 40px 0; text-align: center; color: var(--text-secondary); }}
+    [hidden] {{ display: none !important; }}
+
     .number-badge {{
       position: absolute;
       top: 12px;
@@ -666,24 +754,44 @@ def generate_gallery_html(results: list, query: str) -> str:
 <body>
   <header>
     <div class="logo-container">
-      <h1>🎨 Comic Covers Selection</h1>
+      <h1>Comic Covers Selection</h1>
       <div class="subtitle">Search: "{escaped_query}"</div>
     </div>
     <div class="filter-tabs">
       <button class="filter-tab active" id="tab-all" onclick="setFilter('all')">All <span class="tab-count">{len(results)}</span></button>
-      <button class="filter-tab" id="tab-single" onclick="setFilter('single')">📖 Single Issues <span class="tab-count">{n_single}</span></button>
-      <button class="filter-tab" id="tab-collection" onclick="setFilter('collection')">📚 Collections <span class="tab-count">{n_collection}</span></button>
+      <button class="filter-tab" id="tab-single" onclick="setFilter('single')">Single Issues <span class="tab-count">{n_single}</span></button>
+      <button class="filter-tab" id="tab-collection" onclick="setFilter('collection')">Collections <span class="tab-count">{n_collection}</span></button>
     </div>
     <div class="controls">
       <span class="select-count" id="select-count">0 of {len(results)} selected</span>
-      <button class="btn" onclick="selectAll()">Select All</button>
+      <button class="btn" onclick="selectAll()">Select visible</button>
       <button class="btn" onclick="clearSelection()">Clear</button>
       <button class="btn btn-primary" id="download-btn" disabled onclick="openConfirmation()">Download Selected</button>
     </div>
   </header>
 
+  <section class="search-tools" aria-label="Find a comic run">
+    <div class="search-fields">
+      <label>Series<select id="series-filter" onchange="applyFilters()"><option value="">All series</option></select></label>
+      <label>Title / writer keywords<input id="title-filter" type="search" placeholder="Filter these results" oninput="applyFilters()"></label>
+      <label>From year<input id="year-from" type="number" min="1900" max="2099" placeholder="Any" oninput="applyFilters()"></label>
+      <label>Through year<input id="year-to" type="number" min="1900" max="2099" placeholder="Any" oninput="applyFilters()"></label>
+      <label>From issue<input id="issue-from" type="number" min="0" step="any" placeholder="Any" oninput="applyFilters()"></label>
+      <label>Through issue<input id="issue-to" type="number" min="0" step="any" placeholder="Any" oninput="applyFilters()"></label>
+      <label>Group by<select id="group-by" onchange="applyFilters()"><option value="series">Series</option><option value="year">Year</option><option value="none">No grouping</option></select></label>
+      <label>Sort<select id="sort-by" onchange="applyFilters()"><option value="reading">Year, then issue / volume</option><option value="issue">Issue / volume number</option><option value="newest">Newest year first</option><option value="title">Title</option></select></label>
+    </div>
+    <div class="search-summary">
+      <span id="results-summary" role="status" aria-live="polite"></span>
+      <label><input id="include-undated" type="checkbox" onchange="applyFilters()"> Include unknown years in year filters</label>
+      <button class="btn" onclick="resetFilters()">Reset filters</button>
+    </div>
+    <p class="search-note">Choose a series, year range and issue range, then Select visible. Years and series are inferred from listing titles; year ranges match when they overlap. Issue ranges include overlapping bundles. Writer keywords only match names in titles.</p>
+  </section>
+
   <div class="container">
-    <div class="grid">{cards_html}</div>
+    <p id="empty-results" hidden>No matching comics. Try a wider year or issue range.</p>
+    <div id="results">{cards_html}</div>
   </div>
 
   <div class="modal-backdrop" id="modal-backdrop">
@@ -703,9 +811,42 @@ def generate_gallery_html(results: list, query: str) -> str:
   </div>
 
   <script>
+    function coverLoaded(img) {{
+      img.style.visibility = 'visible';
+      const status = img.parentElement.querySelector('.cover-status');
+      if (status) status.hidden = true;
+    }}
+
+    function coverFailed(img) {{
+      img.style.visibility = 'hidden';
+      const status = img.parentElement.querySelector('.cover-status');
+      if (!status) return;
+      status.hidden = false;
+      status.querySelector('span').textContent = 'Cover unavailable';
+      status.querySelector('button').hidden = false;
+    }}
+
+    function retryCover(event, button) {{
+      event.stopPropagation();
+      const status = button.parentElement;
+      const img = status.parentElement.querySelector('img');
+      status.querySelector('span').textContent = 'Loading cover…';
+      button.hidden = true;
+      img.src = img.src.split('?')[0] + '?retry=' + Date.now();
+    }}
+
+    // Images can complete before this script executes (especially cached ones).
+    document.querySelectorAll('.card img').forEach(img => {{
+      if (img.complete) {{
+        if (img.naturalWidth > 0) coverLoaded(img);
+        else coverFailed(img);
+      }}
+    }});
+
     const selectedIndices = new Set();
     const totalResults = {len(results)};
-    let activeFilter = 'all';
+    let activeFilter = {initial_filter};
+    const comicMetadata = {metadata_json};
 
     function visibleCards() {{
       return Array.from(document.querySelectorAll('.card:not(.hidden)'));
@@ -713,7 +854,8 @@ def generate_gallery_html(results: list, query: str) -> str:
 
     function updateHeader() {{
       const count = selectedIndices.size;
-      document.getElementById('select-count').innerText = `${{count}} of ${{totalResults}} selected`;
+      const hiddenSelected = document.querySelectorAll('.card.hidden.selected').length;
+      document.getElementById('select-count').innerText = `${{count}} selected${{hiddenSelected ? ` (${{hiddenSelected}} hidden by filters)` : ''}}`;
       document.getElementById('download-btn').disabled = count === 0;
     }}
 
@@ -723,14 +865,7 @@ def generate_gallery_html(results: list, query: str) -> str:
       ['all','single','collection'].forEach(t => {{
         document.getElementById(`tab-${{t}}`).classList.toggle('active', t === type);
       }});
-      // Show / hide cards
-      document.querySelectorAll('.card').forEach(card => {{
-        if (type === 'all' || card.dataset.type === type) {{
-          card.classList.remove('hidden');
-        }} else {{
-          card.classList.add('hidden');
-        }}
-      }});
+      applyFilters();
     }}
 
     function toggleCard(cardElement, index) {{
@@ -805,7 +940,6 @@ def generate_gallery_html(results: list, query: str) -> str:
         if (data.status === 'success') {{
           document.querySelector('.modal-body').innerHTML = `
             <div style="text-align: center; padding: 20px;">
-              <div style="font-size: 3rem; color: var(--success-color); margin-bottom: 12px;">✓</div>
               <h3>Selection Confirmed!</h3>
               <p style="color: var(--text-secondary); margin-top: 8px;">Please return to your terminal to continue the download.</p>
             </div>
@@ -827,12 +961,13 @@ def generate_gallery_html(results: list, query: str) -> str:
         confirmBtn.innerText = 'Confirm & Download';
       }});
     }}
+    {organizer_script}
   </script>
 </body>
 </html>"""
     return html
 
-def start_selection_server(results: list, query: str):
+def start_selection_server(results: list, query: str, filter_type: str = 'all'):
     """Starts the selection HTTP server in a background thread and returns the port & server object."""
     global _current_search_results, _current_search_query, _selected_indices, _selection_event
     _current_search_results = results
@@ -840,7 +975,11 @@ def start_selection_server(results: list, query: str):
     _selected_indices = None
     _selection_event.clear()
     
-    server = http.server.HTTPServer(('127.0.0.1', 0), SelectionServerHandler)
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), SelectionServerHandler)
+    server.results = list(results)
+    server.query = query
+    server.filter_type = filter_type
+    server.cover_store = CoverStore(Path(__file__).resolve().parent / '.cover_cache')
     port = server.server_address[1]
     
     def run_server():
@@ -879,11 +1018,12 @@ def interactive_search(query: str, filter_type: str = "all") -> list:
         if not display_results:
             console.print(f"[yellow][-] No {'single issues' if filter_type == 'single' else 'collections'} found. Showing all results.[/yellow]")
             display_results = all_results
+            filter_type = 'all'
     else:
         display_results = all_results
 
     # Start selection server (always using all_results so indices are stable)
-    port, server = start_selection_server(all_results, query)
+    port, server = start_selection_server(all_results, query, filter_type)
     browser_url = f"http://127.0.0.1:{port}/"
     
     import webbrowser
@@ -894,11 +1034,23 @@ def interactive_search(query: str, filter_type: str = "all") -> list:
     # Terminal list — show only filtered results but with global indices preserved
     console.print()
     console.rule("[bold]Search Results[/bold]")
-    for title, url, img, kind in classified:
-        idx = all_results.index((title, url, img)) + 1
+    group_name = None
+    table = None
+    for idx, (title, url, img, kind) in enumerate(classified, start=1):
         if filter_type == "all" or kind == filter_type:
-            type_label = "[blue]issue[/blue]" if kind == "single" else "[magenta]collection[/magenta]"
-            console.print(f"  [dim]{idx:>3}.[/dim] {title} {type_label}")
+            meta = title_metadata(title)
+            if meta['group_key'] != group_name:
+                if table is not None:
+                    console.print(table)
+                group_name = meta['group_key']
+                table = Table(title=Text(meta['group']), title_style='bold cyan', box=None, padding=(0, 1))
+                table.add_column('#', style='dim', justify='right')
+                table.add_column('Title')
+                table.add_column('Year', style='yellow', no_wrap=True)
+                table.add_column('Type', style='dim')
+            table.add_row(str(idx), Text(title), meta['years'], kind)
+    if table is not None:
+        console.print(table)
     console.rule(style="dim")
     
     shown = len(display_results) if filter_type != "all" else len(all_results)
@@ -945,7 +1097,7 @@ def interactive_search(query: str, filter_type: str = "all") -> list:
                     console.print("[yellow][-] Cancelled.[/yellow]")
                     sys.exit(0)
                 if choice == 'all':
-                    selected_items = all_results
+                    selected_items = display_results
                     break
                 
                 # Parse manual indices
@@ -1369,7 +1521,7 @@ def interactive_mode(default_format: str = "pdf", default_filter: str = "all"):
     No flags or arguments needed.
     """
     console.print()
-    console.rule("[bold red]🎨  Comic Downloader[/bold red]")
+    console.rule("[bold red]Comic Downloader[/bold red]")
     console.print()
     console.print("  [dim]Commands available at any prompt:[/dim]")
     console.print("    [cyan]q[/cyan] / [cyan]quit[/cyan]       → exit")
