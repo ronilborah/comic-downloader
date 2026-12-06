@@ -1,4 +1,6 @@
-/downloads
-/.venv
-/__pycache__
-/.cover_cache
+/downloads/
+/.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+/.cover_cache/

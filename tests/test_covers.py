@@ -12,6 +12,11 @@ from PIL import Image
 import requests
 
 import cli
+import cover_picker
+import json
+import shutil
+import subprocess
+import run_presets
 from covers import CoverStore, image_candidates, page_cover_candidates
 
 
@@ -47,7 +52,8 @@ class DiscoveryTests(unittest.TestCase):
             'https://cdn.example/cover.jpg', 'https://example.org/alternative.jpg'])
 
     def test_gallery_escapes_titles_and_uses_local_covers(self):
-        html = cli.generate_gallery_html([('<bad "title">', 'https://example.org/comic/', None)], '<query>')
+        html = cover_picker.generate_gallery_html([('<bad "title">', 'https://example.org/comic/', None)],
+            ['<query>'], {'https://example.org/comic': '<query>'}, {}, set(), [])
         self.assertIn('src="/covers/1"', html)
         self.assertIn('alt="&lt;bad &quot;title&quot;&gt;"', html)
         self.assertIn('&lt;query&gt;', html)
@@ -127,13 +133,13 @@ class StoreTests(unittest.TestCase):
 
 class HTTPTests(unittest.TestCase):
     def test_gallery_handler_without_socket(self):
-        handler = cli.SelectionServerHandler.__new__(cli.SelectionServerHandler)
+        handler = cover_picker.GalleryHandler.__new__(cover_picker.GalleryHandler)
         handler.request_version = 'HTTP/1.1'
         handler.requestline = 'GET /covers/1 HTTP/1.1'
         handler.command = 'GET'
         handler.server = SimpleNamespace(results=[('Comic', 'https://example.org/comic/', None)],
                                          cover_store=unittest.mock.Mock())
-        for result, status, cache in ((b'image', b'200 OK', b'max-age=86400'),
+        for result, status, cache in ((b'image', b'200 OK', b'no-store'),
                                      (None, b'503 Service Unavailable', b'no-store')):
             handler.path = '/covers/1?retry=123'
             handler.wfile = io.BytesIO()
@@ -189,8 +195,10 @@ class HTTPTests(unittest.TestCase):
         url = f'http://127.0.0.1:{upstream.server_port}/cover.png'
         page = f'http://127.0.0.1:{upstream.server_port}/comic/'
         with tempfile.TemporaryDirectory() as directory:
-            with patch.object(cli, 'CoverStore', return_value=CoverStore(directory)):
-                port, gallery = cli.start_selection_server([('Comic', page, url)], 'test')
+            with patch.object(cover_picker, 'CoverStore', return_value=CoverStore(directory)):
+                gallery = cover_picker.GalleryServer([('Comic', page, url)], ['test'], {}, '')
+                threading.Thread(target=gallery.serve_forever, daemon=True).start()
+                port = gallery.server_port
             try:
                 response = requests.get(f'http://127.0.0.1:{port}/covers/1?retry=1', timeout=10)
                 self.assertEqual(response.status_code, 200)
@@ -205,6 +213,53 @@ class HTTPTests(unittest.TestCase):
             finally:
                 gallery.shutdown()
                 gallery.server_close()
+
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for the gallery interaction test')
+    def test_gallery_interactions(self):
+        results = [
+            ('Batman #1 (2016)', 'https://example.org/one/', None),
+            ('Batman #10 (2016)', 'https://example.org/ten/', None),
+            ('Batman #2 (2016)', 'https://example.org/two/', None),
+            ('Batman #1 (2024)', 'https://example.org/relaunch/', None),
+            ('Batman #3', 'https://example.org/undated/', None),
+            ('Batman #1–6 (2016–2017)', 'https://example.org/bundle/', None),
+            ('Superman #1 (2016)', 'https://example.org/superman/', None),
+        ]
+        origins = {cli.listing_key(url): 'Batman' for _, url, _ in results}
+        html = cover_picker.generate_gallery_html(results, ['Batman'], origins, {}, set(), [])
+        payload = dict(html=html, cards=[dict(index=str(i), title=title, type=cli.classify_title(title))
+                                        for i, (title, _, _) in enumerate(results, 1)])
+        script = Path(__file__).parent / 'test_gallery.js'
+        result = subprocess.run(['node', str(script)], input=json.dumps(payload),
+                                text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+    def test_tab_confirms_a_combined_batch_and_saves_all_search_terms(self):
+        terms = ['Hush', 'Zatanna']
+        rows = [(term + ' #1', 'https://example.org/' + term, None) for term in terms]
+        origins = {row[1]: term for row, term in zip(rows, terms)}
+        formats = dict(format='native', dest='~/Comics')
+        def select_covers(url):
+            origin = url.rstrip('/')
+            html = requests.get(url, timeout=3).text
+            self.assertIn('Hush #1', html)
+            self.assertIn('Zatanna #1', html)
+            def submit(path, payload):
+                return requests.post(origin + path, json=payload, headers={'Origin': origin}, timeout=3)
+            self.assertTrue(submit('/presets', dict(name='Pull list', **formats)).ok)
+            self.assertEqual(submit('/submit', dict(indices=[3], settings=formats)).status_code, 400)
+            self.assertTrue(submit('/submit', dict(indices=[2, 1, 2], settings=formats)).ok)
+            return True
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run_presets, 'PRESET_FILE', Path(tmp) / 'presets.json'), \
+             patch('webbrowser.open_new_tab', side_effect=select_covers) as opener:
+            selected, _ = cover_picker.browse_covers(rows, terms, origins, formats, set(), [], cli.console)
+            if not opener.called:
+                self.skipTest('Loopback sockets unavailable')
+            opener.assert_called_once()
+            self.assertEqual(selected, ([1, 2], formats))
+            self.assertEqual(run_presets.load_presets()['Pull list']['queries'], terms)
 
 
 if __name__ == '__main__':

@@ -96,6 +96,9 @@ class CoverStore:
                     raise ValueError('Cover response is too large')
             return bytes(data), response.url
 
+    def fetch_page(self, page_url):
+        return self._get(page_url, page_url, 3 * 1024 * 1024)
+
     @staticmethod
     def _image(data):
         # Decode the actual body: an HTTP 200 challenge page is not a cover.
@@ -140,7 +143,7 @@ class CoverStore:
                 data = fetch(urljoin(page_url, thumbnail_url)) if thumbnail_url else None
                 if data is None:
                     try:
-                        body, final_url = self._get(page_url, page_url, 3 * 1024 * 1024)
+                        body, final_url = self.fetch_page(page_url)
                         soup = BeautifulSoup(body, 'html.parser')
                         for url in page_cover_candidates(soup, final_url)[:8]:
                             data = fetch(url)

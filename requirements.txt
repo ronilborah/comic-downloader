@@ -3,3 +3,5 @@ beautifulsoup4==4.12.2
 Pillow
 rarfile
 rich
+pypdf>=6,<7
+playwright>=1.50,<2

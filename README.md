@@ -1,168 +1,87 @@
 # Comic Downloader
 
-A CLI tool to search and download comics from [getcomics.org](https://getcomics.org), with a visual cover preview, real-time progress bars, and a persistent download history.
+Search GetComics for several titles, pick issues by their covers in one browser tab, and download them together. Save a reading list to check for new issues whenever you want.
 
----
+## Start the CLI
 
-## Features
+From this project folder on macOS or Linux, run:
 
-- **Full-text search** — searches all result pages concurrently
-- **Cover preview** — opens a browser gallery so you can browse covers before downloading
-- **Reliable cover loading** — fetches covers locally with referrer headers and retries, recognizes lazy/responsive images, and checks the comic page for alternative covers. Successful covers are cached in `.cover_cache/` for future searches; unavailable covers have a Retry button. The first covers load immediately and the rest load as you scroll.
-- **Organized search** — groups results by series or year, sorts issues numerically, and filters by series, title keywords, year range, and issue range. Select a whole visible group or all filtered results to download a run. Terminal results also show series groups and years.
-- **Resilient search** — retries temporary search failures, removes duplicate listings, keeps a stable result order, and reports any pages it could not retrieve.
-- **Progress bar** — shows filename, download speed, size, and ETA live
-- **Download history** — tracks every download; view or clear it any time
-- **Skip duplicates** — automatically skips files you've already downloaded
-- **Auto PDF conversion** — converts CBZ/CBR/ZIP archives to PDF after download (optional)
-- **Flexible output formats** — choose to keep archives in their native formats (`.cbz`, `.cbr`, `.zip`) or convert to `.pdf`
-- **Rich terminal output** — colored, structured output throughout
-
----
-
-## Installation
-
-```bash
-# 1. Clone the repo
-git clone https://github.com/your-username/comic-downloader.git
-cd comic-downloader
-
-# 2. Create a virtual environment (optional but recommended)
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-
-# 3. Install dependencies
-pip install -r requirements.txt
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python cli.py
 ```
 
-> **macOS only — CBR/RAR support:** Install `unar` for RAR extraction:
-> ```bash
-> brew install unar
-> ```
+If the environment is already set up, only the last command is needed. On macOS you can also double-click `launch.command` to start in Terminal. On Windows use `.venv\Scripts\python.exe` for the install and launch commands.
 
----
+## Pick issues from several titles
 
-## Usage
+Choose **1  Search comics** (or press Enter), then enter:
 
-### Interactive mode (recommended — no flags needed)
-
-```bash
-python cli.py
+```text
+Hush, Dark Knights of Steel, Zatanna, Wonder Woman
 ```
 
-You'll be guided step by step:
-1. Enter a search query (or a direct URL, or `history`)
-2. A browser window opens with cover art for every result
-3. Pick what to download: `1`, `1,3`, `1-4`, or `all`
-4. Confirm the download folder (default: `./downloads`)
-5. Files download with a live progress bar, then auto-convert to PDF
+The CLI opens one browser tab with covers from every search, grouped by search title. Click any mix of covers, click **Download Selected**, then **Confirm & Download** to send the whole batch to the CLI. Preset searches use the same picker.
 
-To find a particular run in the browser gallery:
+As covers come into view, each card loads the listing’s description, explicit collected issues, and available edition details such as language, image format, year, and size. Expand a description to read it in full. Issue lists come from the source page.
 
-1. Choose the **Series** (numbered relaunch volumes are separated when the title identifies them).
-2. Set **From year / Through year**, then switch to **Single Issues** or **Collections** as appropriate.
-3. Optionally set **From issue / Through issue** or narrow titles with writer/story keywords.
-4. Use **Select visible** or **Select group**, then review **Download Selected**.
+Select a cover to reveal **Download source**, or change it beside the issue in the confirmation dialog. **Default (automatic)** uses the existing mirror order. An explicit choice applies only to that issue, including on retry. Buttons are grouped by edition when the page offers multiple scans or versions. Hosts marked **opens host** open in your browser on confirmation for you to finish there. The CLI records files it downloads successfully.
 
-Series and years come from listing titles, not a verified run database. Undated titles show **Unknown year**; a checkbox includes them when filtering by year. Date and issue ranges match overlapping bundles, which may contain material outside your chosen range. Collections and single issues can cover the same material. Selections remain selected when you change filters, and the header counts selected items hidden by the current filters.
+To choose in Terminal, press Enter there. Results appear under each search title, with one set of numbers across all titles. A listing that matches twice appears under its first matching search. Put a title containing a comma in double quotes, for example `"Batman, Incorporated", Zatanna`.
 
----
+| At the selection prompt | What happens |
+| --- | --- |
+| `1,4-6,12` | Review these five issues and confirm one download batch. |
+| `all` | Review every visible result, including previously downloaded files. |
+| `new` | Review only matches missing from your download library. |
+| `save Wednesday` | Save these search terms and settings as a preset. Continue picking issues. |
+| `follow 1,12` | Name a preset for the series represented by those rows. Future issues in those series can match. |
+| `q` | Leave this selection. |
 
-### Search directly
+A followed series uses the series name and volume when the listing supplies one. Use `follow` when a broad search such as Batman also returns related titles you don't read. A saved keyword search is useful for storylines such as Hush that can span series.
 
-```bash
-python cli.py -s "batman"
-python cli.py -s "batman" -d ~/Comics   # custom folder
+## Use a preset on new comic book day
+
+Choose **2  Open a saved preset** to see your saved lists and open one by number. You can also enter `preset Wednesday` directly. Each run searches the current listings. A comic counts as downloaded while its history entry points to a nonempty file on disk. Moving or deleting the file makes the listing eligible for `new` again.
+
+For the same workflow with flags:
+
+```sh
+# Create or replace a search preset and choose its download folder.
+.venv/bin/python cli.py -s "Hush" "Dark Knights of Steel" "Zatanna" "Wonder Woman" --save-preset Wednesday -d ~/Comics
+
+# Search again and pick issues by cover.
+.venv/bin/python cli.py --preset Wednesday
+
+# Download all missing matches immediately.
+.venv/bin/python cli.py --preset Wednesday --new
 ```
 
-### Download from a direct URL
+Use `--all` to download every visible match immediately, including ones you already own. Quote multi-word titles on the command line. Each argument after `-s` is one literal title, and you can also repeat the flag. For example, `-s "Batman, Incorporated" -s "Wonder Woman"` searches for two titles.
 
-```bash
-python cli.py https://getcomics.org/dc/batman-vol-1/
+## Settings and other commands
+
+Downloads default to PDF in `./downloads`. At the main prompt, `settings` changes the folder, output format and issue-type filter for the session. A preset remembers these settings. With flags, `-d`, `-f`, and `--filter` override them for that run. Use `--filter single` for individual issues or `--filter collection` for collected editions.
+
+| Command | Purpose |
+| --- | --- |
+| `--presets` | List preset names and search titles. |
+| `--history` | Show recent downloads and filenames. |
+| `--clear-history` | Clear the record used to identify downloaded issues. Comic files stay on disk. |
+| `URL -d ~/Comics` | Download from a comic listing directly. |
+| `--merge-folders FOLDER [FOLDER ...]` | Create issue PDFs from local folders of pages. |
+| `--help` | Show all flags. |
+
+Presets live in `~/.comic_downloader_presets.json` and download history in `~/.comic_downloader_history.json`. Earlier single-title presets retain their saved filters and download settings.
+
+Interrupted transfers can resume when the host supports it. Failed PDF conversions keep the source archive. For original comic archives, use `-f native`. CBR extraction needs a RAR tool such as `unar` on macOS. JavaScript-only VikingFile mirrors use headless Chrome or Playwright Chromium.
+
+## Tests
+
+```sh
+.venv/bin/python -m unittest discover -s tests
 ```
-
-### View download history
-
-```bash
-python cli.py --history
-```
-
-Or inside interactive mode: type `history` at the search prompt.
-
-### Clear download history
-
-```bash
-python cli.py --clear-history
-```
-
-Or inside interactive mode: type `clear-history`.
-
----
-
-## Interactive commands
-
-These can be typed at the **search prompt** inside interactive mode:
-
-| Command           | Action                              |
-|-------------------|-------------------------------------|
-| `q` / `quit`      | Exit the program                    |
-| `history`         | Show past download table            |
-| `clear-history`   | Wipe all history                    |
-| `url <URL>`       | Download directly from a URL        |
-
----
-
-## Selection syntax
-
-After results are shown, pick what to download:
-
-| Input     | Meaning                        |
-|-----------|--------------------------------|
-| `1`       | Download item #1               |
-| `1,3,5`   | Download items 1, 3, and 5     |
-| `1-4`     | Download items 1 through 4     |
-| `all`     | Download everything            |
-| `q`       | Cancel and go back             |
-
----
-
-## Options
-
-```
-usage: python cli.py [-h] [-s QUERY] [-d FOLDER] [-f {pdf,cbz,cbr,zip,native}] [--history] [--clear-history] [url]
-
-positional arguments:
-  url                 Direct URL of the comic page to download
-
-options:
-  -s, --search QUERY      Search for comics by title
-  -d, --dest   FOLDER     Download folder (default: ./downloads)
-  -f, --format FORMAT     Output file format: pdf, cbz, cbr, zip, native (default: pdf)
-  --history               Show past download history
-  --clear-history         Clear all download history
-```
-
----
-
-## Requirements
-
-| Package        | Purpose                          |
-|----------------|----------------------------------|
-| `requests`     | HTTP requests                    |
-| `beautifulsoup4` | HTML parsing                   |
-| `Pillow`       | Image processing / PDF creation  |
-| `rarfile`      | CBR/RAR archive extraction       |
-| `rich`         | Progress bars, colors, tables    |
-
----
-
-## History file
-
-Downloads are recorded in `~/.comic_downloader_history.json`. Each entry stores:
-- Title, source URL, filename, destination folder
-- Download date and file size (MB)
-
----
 
 ## License
 

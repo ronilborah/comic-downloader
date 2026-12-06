@@ -63,6 +63,12 @@ for (const id of ['results', 'series-filter', 'title-filter', 'year-from', 'year
   ids.set(id, element);
   root.append(element);
 }
+for (const id of ['exclude-filter', 'hide-owned', 'run-report', 'overlap-report', 'output-format',
+                  'download-dest', 'preset-name', 'preset-status']) {
+  const element = new Element();
+  ids.set(id, element);
+  root.append(element);
+}
 ids.get('group-by').value = 'series';
 ids.get('sort-by').value = 'reading';
 payload.cards.forEach(item => {
@@ -159,4 +165,63 @@ set('group-by', 'none');
 set('sort-by', 'issue');
 run('applyFilters()');
 assert.deepEqual(visibleIds(), [1, 4, 6, 3, 5, 2]);
+
+// Completeness accounts for explicit bundles and owned files, even when hidden.
+run('resetFilters(); clearSelection(); comicMetadata["1"].owned = true');
+set('series-filter', 'batman|');
+set('year-from', '2016');
+set('year-to', '2016');
+set('issue-from', '1');
+set('issue-to', '10');
+ids.get('hide-owned').checked = true;
+run('applyFilters(); checkRun()');
+assert.match(ids.get('run-report').textContent, /Owned \(1\): #1/);
+assert.match(ids.get('run-report').textContent, /Available, not owned \(6\): #2–6, #10/);
+assert.match(ids.get('run-report').textContent, /Not found in the matching listings \(3\): #7–9/);
+run('ownedMetadata.push({...comicMetadata["1"], issue_start: 7, issue_end: 7}); checkRun()');
+assert.match(ids.get('run-report').textContent, /Owned \(2\): #1, #7/);
+assert.match(ids.get('run-report').textContent, /Not found in the matching listings \(2\): #8–9/);
+run('ownedMetadata.pop()');
+run('selectMissing()');
+assert.equal(run('selectedIndices.has(1)'), false);
+assert.equal(run('selectedIndices.has(4)'), false);
+assert.equal(run('selectedIndices.has(6)'), true);
+assert.match(ids.get('overlap-report').textContent, /overlaps/);
+run("preferSelection('collection')");
+assert.equal(run('selectedIndices.has(3)'), false);
+assert.equal(run('selectedIndices.has(2)'), true); // #10 isn't covered by the bundle.
+
+// A partial set of singles must never remove a larger bundle.
+run('clearSelection(); selectGroup(allCards.filter(card => [1,3,6].includes(Number(card.dataset.index))))');
+run("preferSelection('single')");
+assert.equal(run('selectedIndices.has(6)'), true);
+run('comicMetadata["6"].owned = true; selectMissing()');
+assert.equal(run('selectedIndices.has(3)'), false); // Already covered by the owned #1–6 bundle.
+assert.equal(run('selectedIndices.has(2)'), true);
+run('comicMetadata["6"].owned = false');
+set('exclude-filter', '#10');
+run('applyFilters()');
+assert.equal(visibleIds().includes(2), false);
+
+// Presets restore controls and preserve a saved series absent from new results.
+run('initialPreset.filters = {"series-filter":"absent|","issue-from":"1","issue-to":"5"}; initialPreset.format="native"; initialPreset.dest="~/Comics"; applyInitialPreset(); applyFilters()');
+assert.deepEqual(visibleIds(), []);
+assert.equal(ids.get('output-format').value, 'native');
+assert.equal(ids.get('download-dest').value, '~/Comics');
+assert.equal(ids.get('series-filter').children.at(-1).value, 'absent|');
 console.log('Gallery interaction checks passed.');
+
+let savedBody;
+context.fetch = async (url, options) => {
+  assert.equal(url, '/presets');
+  savedBody = JSON.parse(options.body);
+  return {ok: true, json: async () => ({status: 'success'})};
+};
+set('preset-name', 'Saved run');
+Promise.resolve(run('saveRunPreset()')).then(() => {
+  assert.equal(savedBody.name, 'Saved run');
+  assert.equal(savedBody.format, 'native');
+  assert.equal(savedBody.dest, '~/Comics');
+  assert.equal(savedBody.filters['series-filter'], 'absent|');
+  assert.match(ids.get('preset-status').textContent, /Saved/);
+}).catch(error => { console.error(error); process.exitCode = 1; });

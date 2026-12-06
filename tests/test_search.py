@@ -1,8 +1,8 @@
-import json
-from pathlib import Path
-import shutil
-import subprocess
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import run_presets
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -107,36 +107,99 @@ class SearchTests(unittest.TestCase):
     def test_terminal_all_respects_type_filter_and_renders_groups(self):
         results = [('Batman #1 (2016)', 'https://example.org/one/', None),
                    ('Batman Vol. 1 (2017)', 'https://example.org/trade/', None)]
-        event = MagicMock()
-        event.wait.return_value = False
-        with patch.object(cli, 'search_comics_all', return_value=results), \
-             patch.object(cli, 'start_selection_server', return_value=(9999, MagicMock())), \
-             patch.object(cli, '_selection_event', event), \
-             patch.object(cli.select, 'select', return_value=([None], [], [])), \
-             patch.object(cli.sys.stdin, 'readline', return_value='all\n'), \
-             patch('webbrowser.open'), patch.object(cli, 'console'):
-            chosen = cli.interactive_search('Batman', 'single')
-        self.assertEqual(chosen, [results[0]])
-
-    @unittest.skipUnless(shutil.which('node'), 'Node is required for the gallery interaction test')
-    def test_gallery_interactions(self):
-        results = [
-            ('Batman #1 (2016)', 'https://example.org/one/', None),
-            ('Batman #10 (2016)', 'https://example.org/ten/', None),
-            ('Batman #2 (2016)', 'https://example.org/two/', None),
-            ('Batman #1 (2024)', 'https://example.org/relaunch/', None),
-            ('Batman #3', 'https://example.org/undated/', None),
-            ('Batman #1–6 (2016–2017)', 'https://example.org/bundle/', None),
-            ('Superman #1 (2016)', 'https://example.org/superman/', None),
-        ]
-        html = cli.generate_gallery_html(results, 'Batman')
-        payload = dict(html=html, cards=[dict(index=str(i), title=title, type=cli.classify_title(title))
-                                        for i, (title, _, _) in enumerate(results, 1)])
-        script = Path(__file__).parent / 'test_gallery.js'
-        result = subprocess.run(['node', str(script)], input=json.dumps(payload),
-                                text=True, capture_output=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        with patch.object(cli, 'browse_covers', return_value=(None, None)), \
+             patch.object(cli, 'search_comics_all', return_value=results), \
+             patch('builtins.input', side_effect=['all', 'y']), \
+             patch.object(cli, 'download_many', return_value=[]) as download, \
+             patch.object(cli, 'owned_urls', return_value=set()), patch.object(cli, 'console'):
+            self.assertTrue(cli.run_search(['Batman'], dict(type='single', dest='out', format='pdf')))
+        download.assert_called_once_with([results[0]], 'out', fmt='pdf')
 
 
-if __name__ == '__main__':
-    unittest.main()
+class PullListTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.library = Path(temp.name) / 'presets.json'
+        self.enterContext(patch.object(run_presets, 'PRESET_FILE', self.library))
+        self.gallery = self.enterContext(patch.object(cli, 'browse_covers', return_value=(None, None)))
+        self.output = self.enterContext(patch.object(cli, 'console'))
+        self.owned = self.enterContext(patch.object(cli, 'owned_urls', return_value=set()))
+        self.download = self.enterContext(patch.object(cli, 'download_many', return_value=[]))
+        self.bat = ('Batman #1 (2026)', 'https://example.org/bat/', None)
+        self.zat = ('Zatanna #2 (2026)', 'https://example.org/zat/', None)
+        self.other = ('Batman Beyond #1 (2026)', 'https://example.org/beyond/', None)
+        self.results = {'Batman': [self.bat, self.other], 'Zatanna': [
+            (self.bat[0], 'https://example.org/bat#top', None), self.zat]}
+        self.search = self.enterContext(patch.object(cli, 'search_comics_all',
+            side_effect=lambda query, pages: self.results[query]))
+
+    def invoke(self, *args, inputs=()):
+        with patch.object(cli.sys, 'argv', ['cli.py', *args]), patch('builtins.input', side_effect=inputs):
+            return cli.main()
+
+    def test_single_checkout_across_queries_with_duplicate_url_and_invalid_range(self):
+        self.assertEqual(self.invoke('-s', 'Batman', '-s', 'Zatanna', inputs=['1,4', '1,3', 'y']), 0)
+        self.download.assert_called_once_with([self.bat, self.zat], './downloads', fmt='pdf')
+
+    def test_interactive_follow_and_reopen_by_number_finds_new_issues(self):
+        self.invoke(inputs=['', 'Batman, Zatanna', 'follow 1,3', 'Pull list', 'q', 'q'])
+        self.download.assert_not_called()
+        self.assertEqual(run_presets.load_presets()['Pull list']['queries'], ['Batman', 'Zatanna'])
+        new = ('Batman #2 (2026)', 'https://example.org/bat2', None)
+        self.results['Batman'].append(new)
+        self.owned.return_value = {self.bat[1].rstrip('/'), self.zat[1]}
+        self.invoke(inputs=['2', '1', 'new', '', '0'])
+        self.download.assert_called_once_with([new], './downloads', fmt='pdf')
+
+    def test_save_search_without_fetch_then_run_with_overrides(self):
+        self.invoke('-s', 'Batman', 'Zatanna', 'batman', '--save-preset', 'Wednesday',
+                    '-d', 'library', '-f', 'native', '--filter', 'single')
+        self.search.assert_not_called()
+        self.invoke('--preset', 'Wednesday', '--all', '-d', 'elsewhere')
+        self.gallery.assert_not_called()
+        self.download.assert_called_once_with([self.bat, self.other, self.zat], 'elsewhere', fmt='native')
+        self.assertEqual(run_presets.load_presets()['Wednesday']['dest'], 'library')
+
+    def test_old_single_query_preset_preserves_literal_comma_and_owned_filter(self):
+        self.library.write_text(json.dumps({'Old': dict(query='Batman, Inc.', dest='old', format='cbz',
+                                                       type='single', hide_owned=True)}))
+        self.results['Batman, Inc.'] = [self.bat, self.other]
+        self.owned.return_value = {self.bat[1].rstrip('/')}
+        self.invoke('--preset', 'Old', '--all')
+        self.download.assert_called_once_with([self.other], 'old', fmt='cbz')
+
+    def test_failed_search_preserves_other_terms_and_reports_partial_failure(self):
+        def search(query, pages):
+            if query == 'Batman':
+                raise requests.ConnectionError('offline')
+            return [self.zat]
+        self.search.side_effect = search
+        self.assertEqual(self.invoke('-s', 'Batman', 'Zatanna', '--all'), 1)
+        self.download.assert_called_once_with([self.zat], './downloads', fmt='pdf')
+
+    def test_no_visible_results_never_falls_back_to_other_types(self):
+        self.invoke('-s', 'Batman', '--filter', 'collection', '--all')
+        self.download.assert_not_called()
+
+    def test_all_owned_or_cancelled_never_starts_download(self):
+        self.owned.return_value = {self.bat[1], self.other[1]}
+        self.invoke('-s', 'Batman', '--new')
+        self.invoke('-s', 'Batman', inputs=['1-2', 'q'])
+        self.download.assert_not_called()
+
+    def test_interactive_save_and_return_to_selection(self):
+        self.invoke(inputs=['Batman, Zatanna', 'save My list', '2-3,2', 'y', 'q'])
+        self.assertEqual(run_presets.load_presets()['My list']['queries'], ['Batman', 'Zatanna'])
+        self.download.assert_called_once_with([self.other, self.zat], './downloads', fmt='pdf')
+        self.assertEqual(cli.parse_titles('"Batman, Inc.", Zatanna'), ['Batman, Inc.', 'Zatanna'])
+
+    def test_gallery_selection_across_search_titles_maps_to_one_download_batch(self):
+        self.gallery.return_value = (([1, 3], dict(format='native', dest='Comics')), None)
+        self.invoke('-s', 'Batman', 'Zatanna')
+        self.gallery.assert_called_once()
+        rows, queries, origins = self.gallery.call_args.args[:3]
+        self.assertEqual(rows, [self.bat, self.other, self.zat])
+        self.assertEqual(queries, ['Batman', 'Zatanna'])
+        self.assertEqual(list(origins.values()), ['Batman', 'Batman', 'Zatanna'])
+        self.download.assert_called_once_with([self.bat, self.zat], 'Comics', fmt='native')

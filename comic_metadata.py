@@ -60,15 +60,59 @@ def result_sort_key(result):
             meta['year_start'] or 9999, number if number is not None else float('inf'), natural_key(title))
 
 
+def listing_key(url):
+    parsed = urlsplit(url)
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip('/'), parsed.query, ''))
+
+
 def organize_results(results):
     """Deduplicate page URLs and return deterministic series/year/number order."""
     unique = {}
     for title, url, cover in results:
-        parsed = urlsplit(url)
-        key = urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip('/'), parsed.query, ''))
+        key = listing_key(url)
         if key not in unique:
             unique[key] = (title, url, cover)
         elif not unique[key][2] and cover:
             previous = unique[key]
             unique[key] = (previous[0], previous[1], cover)
     return sorted(unique.values(), key=result_sort_key)
+
+# ── Issue type classifier ──────────────────────────────────────────────────────
+
+_SINGLE_ISSUE_RE = re.compile(
+    r'#\s*\d+'          # contains #N  (the canonical single-issue marker)
+    r'|\bIssue\s+\d+'   # or "Issue 5"
+    r'|\bPart\s+\d+\b', # or "Part 2"
+    re.IGNORECASE,
+)
+
+_COLLECTION_RE = re.compile(
+    r'\bVol\.?\s*\d+'          # Vol. 1 / Vol 1
+    r'|\bVolume\s+\d+'          # Volume 1
+    r'|\bTPB\b'                 # Trade Paperback
+    r'|\bHardcover\b'
+    r'|\bHC\b'
+    r'|\bOmnibus\b'
+    r'|\bCompendium\b'
+    r'|\bComplete\b'
+    r'|\bDeluxe\b'
+    r'|\bAnnual\b'              # Annuals are one-shots, treated as collections
+    r'|\bSpecial\b'
+    r'|\bSaga\b'                # "Batman Saga" collections
+    r'|\bCollection\b'
+    r'|\bv\d+\b'               # short vol abbreviation: v1, v02
+    r'|\b\d+-\d+\b',           # issue-range e.g. "Batman 1-12"
+    re.IGNORECASE,
+)
+
+
+def classify_title(title: str) -> str:
+    """Return 'single' if the title looks like a single issue, 'collection' otherwise."""
+    issues = title_metadata(title)
+    if issues['issue_start'] is not None:
+        return 'single' if issues['issue_start'] == issues['issue_end'] else 'collection'
+    if _COLLECTION_RE.search(title):
+        return 'collection'
+    if _SINGLE_ISSUE_RE.search(title):
+        return 'single'
+    return 'collection'  # default unknown → treat as collection
